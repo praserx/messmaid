@@ -1,23 +1,20 @@
 package main
 
 import (
-	"fmt"
 	"os"
 
-	"github.com/praserx/librarian/pkg/logger"
-	"github.com/praserx/librarian/pkg/version"
+	"github.com/praserx/messmaid/pkg/logger"
+	"github.com/praserx/messmaid/pkg/version"
 
 	"github.com/urfave/cli/v2"
 )
 
-func main() {
-	var err error
-
-	app := &cli.App{
-		Name:      "Librarian",
-		Usage:     "Your personal librarian, to keep the chaos under control.",
-		ArgsUsage: "[config]",
-		Version:   version.VERSION,
+// setupApp initializes the CLI application.
+func setupApp() *cli.App {
+	return &cli.App{
+		Name:    "messmaid",
+		Usage:   "Your personal maid, to keep the chaos under control.",
+		Version: version.Version,
 		Authors: []*cli.Author{
 			{
 				Name:  "Praser",
@@ -38,8 +35,12 @@ func main() {
 			return nil
 		},
 	}
+}
 
-	if err = app.Run(os.Args); err != nil {
-		logger.Fatal(fmt.Sprintf("something goes wrong: %s", err.Error()))
+func main() {
+	app := setupApp()
+	if err := app.Run(os.Args); err != nil {
+		logger.Errorf("fatal error: %s", err.Error())
+		os.Exit(1)
 	}
 }

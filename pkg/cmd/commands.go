@@ -5,10 +5,13 @@ import (
 	"os"
 
 	"github.com/jedib0t/go-pretty/v6/table"
-	"github.com/praserx/librarian/pkg/index"
+	"github.com/praserx/messmaid/pkg/index"
 	"github.com/urfave/cli/v2"
 )
 
+// commandVersion defines a CLI command that prints the program version.
+// It uses the cli.Command struct to specify the command's name, usage, and action.
+// The action function calls cli.VersionPrinter to display the version information.
 var commandVersion = cli.Command{
 	Name:  "version",
 	Usage: "print program version",
@@ -18,11 +21,19 @@ var commandVersion = cli.Command{
 	},
 }
 
+// commandScan defines a CLI command for scanning directories, indexing files,
+// and analyzing file similarities. It requires at least one directory path as
+// an argument. The command performs the following steps:
+// 1. Opens or creates an index file.
+// 2. Scans the provided directories and indexes the files.
+// 3. Analyzes the indexed files for similarities.
+// The command returns an error if any of these steps fail.
 var commandScan = cli.Command{
 	Name:  "scan",
-	Usage: "scan, index and analyse files",
+	Usage: "scan directories, index files, and analyze file similarities",
 	Flags: []cli.Flag{
-		flagSimRate,
+		flagIndexFile,
+		flagSimilarityScore,
 	},
 	Action: func(c *cli.Context) error {
 		var err error
@@ -42,9 +53,17 @@ var commandScan = cli.Command{
 			paths = append(paths, c.Args().Get(i))
 		}
 
-		Scan(idx, paths)
-		Index(idx)
-		Analyze(idx)
+		if err := Scan(idx, paths); err != nil {
+			return err
+		}
+
+		if err := Index(idx); err != nil {
+			return err
+		}
+
+		if err := Analyze(idx); err != nil {
+			return err
+		}
 
 		return nil
 	},
@@ -52,11 +71,23 @@ var commandScan = cli.Command{
 
 // var commandRescan = ""
 
+// commandExplore defines a CLI command that retrieves and displays overall results
+// from an index file. It uses the provided flags to configure the command and
+// performs the following actions:
+// - Opens or creates an index file specified by the "index" flag.
+// - Initializes a table writer to output results to the console.
+// - Lists all similarities from the index and filters them based on a score threshold.
+// - Retrieves file information for each similarity and appends it to the table.
+// - Calculates the total size of the files and displays it in the table footer.
+// - Renders the table to the console.
+//
+// The command returns an error if it fails to open or create the index file.
 var commandExplore = cli.Command{
 	Name:  "explore",
 	Usage: "get overall results",
 	Flags: []cli.Flag{
-		flagSimRate,
+		flagIndexFile,
+		flagSimilarityScore,
 	},
 	Action: func(c *cli.Context) error {
 		var err error
@@ -72,15 +103,15 @@ var commandExplore = cli.Command{
 		t.SetOutputMirror(os.Stdout)
 		t.AppendHeader(table.Row{"Rate", "ID", "Size", "Path"})
 
-		sims, _ := idx.GetAllSimilarities()
+		sims, _ := idx.ListAllSimilarities()
 		for _, sim := range sims {
-			if sim.Rate > 5 {
-				rx, _ := idx.GetRecordByID(sim.IDx)
-				ry, _ := idx.GetRecordByID(sim.IDy)
+			if sim.Score > 5 {
+				rx, _ := idx.GetFileByID(sim.IDx)
+				ry, _ := idx.GetFileByID(sim.IDy)
 
 				t.AppendRows([]table.Row{
-					{sim.Rate, sim.IDx, fmt.Sprintf("%.2f MB", float64(rx.Size)*0.000001), rx.Path},
-					{sim.Rate, sim.IDy, fmt.Sprintf("%.2f MB", float64(ry.Size)*0.000001), ry.Path},
+					{sim.Score, sim.IDx, fmt.Sprintf("%.2f MB", float64(rx.Size)*0.000001), rx.Path},
+					{sim.Score, sim.IDy, fmt.Sprintf("%.2f MB", float64(ry.Size)*0.000001), ry.Path},
 				})
 				t.AppendSeparator()
 
@@ -95,10 +126,24 @@ var commandExplore = cli.Command{
 	},
 }
 
+// commandFlush is a cli.Command that defines the "flush" command.
+// This command is used to flush the index. It takes no flags and
+// performs the action of flushing the database associated with the
+// specified index file.
+//
+// Usage: flush index
+//
+// The action function attempts to open or create the index file
+// specified by the "index" flag. If successful, it calls the
+// FlushDatabase method on the index. If an error occurs while
+// opening or creating the index file, it returns an error indicating
+// the failure.
 var commandFlush = cli.Command{
 	Name:  "flush",
 	Usage: "flush index",
-	Flags: []cli.Flag{},
+	Flags: []cli.Flag{
+		flagIndexFile,
+	},
 	Action: func(c *cli.Context) error {
 		var err error
 		var idx *index.Index

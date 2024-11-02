@@ -1,16 +1,19 @@
 package index
 
 import (
+	"errors"
+	"fmt"
+
 	"gorm.io/driver/sqlite"
 	"gorm.io/gorm"
 	"gorm.io/gorm/logger"
 )
 
 type Index struct {
-	db *gorm.DB
+	DB *gorm.DB
 }
 
-// New returns initialized index instance.
+// New creates a new Index instance and initializes the database.
 func New(indexPath string) (*Index, error) {
 	config := gorm.Config{Logger: logger.Default.LogMode(logger.Silent)}
 
@@ -19,86 +22,133 @@ func New(indexPath string) (*Index, error) {
 		return nil, err
 	}
 
-	db.AutoMigrate(&Schema{}, &Record{}, &SimilarityIndex{})
+	db.AutoMigrate(&Schema{}, &FileMetadata{}, &SimilarityFinding{})
 
 	return &Index{
-		db: db,
+		DB: db,
 	}, nil
 }
 
-// AddRecord method adds record to index under its hashed path as a key.
-func (i *Index) AddRecord(record Record) error {
-	result := i.db.Create(&record)
-	return result.Error
+// AddFile adds a new file to the database.
+func (i *Index) AddFile(file FileMetadata) error {
+	result := i.DB.Create(&file)
+	if result.Error != nil {
+		return fmt.Errorf("failed to add file: %w", result.Error)
+	}
+	return nil
 }
 
-// GetRecord method returns record.
-func (i *Index) GetRecordByID(id string) (Record, error) {
-	var record Record
-	result := i.db.First(&record, id)
-	return record, result.Error
+// GetFileByID retrieves a file by its ID.
+func (i *Index) GetFileByID(id string) (FileMetadata, error) {
+	var file FileMetadata
+	result := i.DB.First(&file, "id = ?", id)
+	if result.Error != nil {
+		return FileMetadata{}, fmt.Errorf("failed to get file by ID %s: %w", id, result.Error)
+	}
+	return file, nil
 }
 
-// GetRecord method returns record.
-func (i *Index) GetRecordByPath(path string) (Record, error) {
-	var record Record
-	result := i.db.Where("path = ?", path).First(&record)
-	return record, result.Error
+// GetFileByPath retrieves a file by its path.
+func (i *Index) GetFileByPath(path string) (FileMetadata, error) {
+	var file FileMetadata
+	result := i.DB.Where("path = ?", path).First(&file)
+	if result.Error != nil {
+		return FileMetadata{}, fmt.Errorf("failed to get file by path %s: %w", path, result.Error)
+	}
+	return file, nil
 }
 
-// GetIndex method returns whole raw index map.
-func (i *Index) GetAllRecords() ([]Record, error) {
-	var records []Record
-	result := i.db.Find(&records)
-	return records, result.Error
+// GetAllFiles retrieves all files from the database.
+func (i *Index) GetAllFiles() ([]FileMetadata, error) {
+	var files []FileMetadata
+	result := i.DB.Find(&files)
+	if result.Error != nil {
+		return nil, fmt.Errorf("failed to get all files: %w", result.Error)
+	}
+	return files, nil
 }
 
-func (i *Index) GetRecordsCount() int64 {
+// GetFilesCount returns the total number of files in the database.
+func (i *Index) GetFilesCount() (int64, error) {
 	var count int64
-	i.db.Table("records").Count(&count)
-	return count
+	result := i.DB.Model(&FileMetadata{}).Count(&count)
+	if result.Error != nil {
+		return 0, fmt.Errorf("failed to count files: %w", result.Error)
+	}
+	return count, nil
 }
 
-// Add method adds record to index under its hashed path as a key.
-func (i *Index) UpdateRecord(record Record) error {
-	result := i.db.Save(&record)
-	return result.Error
+// SaveFile updates an existing file in the database.
+func (i *Index) SaveFile(file FileMetadata) error {
+	result := i.DB.Save(&file)
+	if result.Error != nil {
+		return fmt.Errorf("failed to update file: %w", result.Error)
+	}
+	return nil
 }
 
-func (i *Index) RecordExists(path string) bool {
-	var record Record
-	result := i.db.First(&record, GetFileID(path))
+// DoesFileExist checks if a file exists by its ID.
+func (i *Index) DoesFileExist(id string) bool {
+	var file FileMetadata
+	result := i.DB.First(&file, "id = ?", id)
 	return result.Error == nil
 }
 
-// AddRecord method adds record to index under its hashed path as a key.
-func (i *Index) AddSimilarityIndex(s SimilarityIndex) error {
-	result := i.db.Create(&s)
-	return result.Error
+// DoesFileExistByPath checks if a file exists by its path.
+func (i *Index) DoesFileExistByPath(path string) bool {
+	var file FileMetadata
+	result := i.DB.First(&file, "id = ?", GetFileID(path))
+	return result.Error == nil
 }
 
-// GetRecord method returns record.
-func (i *Index) GetSimilarityIndexByIDs(ix, iy string) (SimilarityIndex, error) {
-	var si SimilarityIndex
-	result := i.db.Where("idx = ? AND idy = ?", ix, iy).First(&si)
-	return si, result.Error
+// AddSimilarityFinding adds a new similarity index to the database.
+func (i *Index) AddSimilarityFinding(s SimilarityFinding) error {
+	result := i.DB.Create(&s)
+	if result.Error != nil {
+		return fmt.Errorf("failed to add similarity index: %w", result.Error)
+	}
+	return nil
 }
 
-// GetIndex method returns whole raw index map.
-func (i *Index) GetAllSimilarities() ([]SimilarityIndex, error) {
-	var similarities []SimilarityIndex
-	result := i.db.Find(&similarities)
-	return similarities, result.Error
+// GetSimilarityFindingByIDs retrieves a similarity index by its IDs.
+func (i *Index) GetSimilarityFindingByIDs(ix, iy string) (SimilarityFinding, error) {
+	var si SimilarityFinding
+	result := i.DB.Where("idx = ? AND idy = ?", ix, iy).First(&si)
+	if result.Error != nil {
+		return SimilarityFinding{}, fmt.Errorf("failed to get similarity index by IDs %s and %s: %w", ix, iy, result.Error)
+	}
+	return si, nil
 }
 
-func (i *Index) SimilarityIndexExists(ix, iy string) bool {
-	var si SimilarityIndex
-	resultx := i.db.Where("idx = ? AND idy = ?", ix, iy).First(&si)
-	resulty := i.db.Where("idx = ? AND idy = ?", iy, ix).First(&si)
-	return resultx.Error == nil || resulty.Error == nil
+// ListAllSimilarities returns all similarity indices from the database.
+func (i *Index) ListAllSimilarities() ([]SimilarityFinding, error) {
+	var similarities []SimilarityFinding
+	result := i.DB.Find(&similarities)
+	if result.Error != nil {
+		return nil, fmt.Errorf("failed to get all similarities: %w", result.Error)
+	}
+	return similarities, nil
 }
 
-func (i *Index) FlushDatabase() {
-	i.db.Unscoped().Where("1 = 1").Delete(&Record{})
-	i.db.Unscoped().Where("1 = 1").Delete(&SimilarityIndex{})
+// DoesSimilarityFindingExists checks if a similarity index exists between two IDs.
+func (i *Index) DoesSimilarityFindingExists(ix, iy string) bool {
+	var si SimilarityFinding
+	result := i.DB.Where("(idx = ? AND idy = ?) OR (idx = ? AND idy = ?)", ix, iy, iy, ix).First(&si)
+	if result.Error != nil || errors.Is(result.Error, gorm.ErrRecordNotFound) {
+		return false
+	}
+	return true
+}
+
+// FlushDatabase deletes all files and similarity indices from the database.
+func (i *Index) FlushDatabase() error {
+	return i.DB.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Unscoped().Where("1 = 1").Delete(&FileMetadata{}).Error; err != nil {
+			return err
+		}
+		if err := tx.Unscoped().Where("1 = 1").Delete(&SimilarityFinding{}).Error; err != nil {
+			return err
+		}
+		return nil
+	})
 }

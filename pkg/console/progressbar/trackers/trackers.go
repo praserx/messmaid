@@ -7,9 +7,9 @@ import (
 
 	"github.com/jedib0t/go-pretty/v6/progress"
 	"github.com/jedib0t/go-pretty/v6/text"
-	"github.com/praserx/librarian/pkg/processor/comparator"
-	"github.com/praserx/librarian/pkg/processor/indexer"
-	"github.com/praserx/librarian/pkg/processor/scanner"
+	"github.com/praserx/messmaid/pkg/processor/comparator"
+	"github.com/praserx/messmaid/pkg/processor/indexer"
+	"github.com/praserx/messmaid/pkg/processor/scanner"
 )
 
 func TrackScannerProgress(pw progress.Writer, wg *sync.WaitGroup) {
