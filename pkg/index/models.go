@@ -12,7 +12,10 @@ const MatchExact = 3
 const StateInitial = 0
 const StateScanned = 1
 
-const SchemaVersion = 1
+const SchemaVersion = 2
+
+const ScanHeartbeatInterval = 20 * time.Second
+const StaleScanTimeout = 2 * time.Minute
 
 type ScanStatus string
 
@@ -63,11 +66,12 @@ type SchemaMigration struct {
 // ScanRun is one completed or attempted directory scan. Failed runs are kept
 // for diagnosis but cannot be used as a diff baseline.
 type ScanRun struct {
-	ID          uint      `gorm:"primaryKey"`
-	StartedAt   time.Time `gorm:"index"`
-	CompletedAt *time.Time
-	Status      ScanStatus `gorm:"index"`
-	Error       string
+	ID              uint      `gorm:"primaryKey"`
+	StartedAt       time.Time `gorm:"index"`
+	LastHeartbeatAt time.Time `gorm:"index"`
+	CompletedAt     *time.Time
+	Status          ScanStatus `gorm:"index"`
+	Error           string
 }
 
 // ScanRoot records a root directory included in a scan run.
@@ -83,7 +87,7 @@ type ScanFile struct {
 	Path       string `gorm:"primaryKey;index"`
 	FileID     string `gorm:"index"`
 	Name       string
-	Hash       string // Sampled content fingerprint; see FileMetadata.Hash.
+	Hash       string // Sampled fingerprint of the first and last 128 bytes, not a full-content hash.
 	Size       int64
 	Extension  string
 	MediaType  string `gorm:"index"`

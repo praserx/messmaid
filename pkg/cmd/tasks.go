@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"os"
@@ -18,11 +19,57 @@ import (
 // Scan walks the requested roots, indexes and compares their media files, and
 // records per-stage timings for the completed scan.
 func Scan(idx *index.Index, paths []string) (uint, error) {
+	return ScanContext(context.Background(), idx, paths)
+}
+
+// ScanContext records one run and propagates cancellation through all stages.
+// A scan is failed, never completed, when traversal or processing is canceled.
+func ScanContext(ctx context.Context, idx *index.Index, paths []string) (uint, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	run, err := idx.StartScan(paths)
 	if err != nil {
 		return 0, err
 	}
+	runCtx, cancelRun := context.WithCancel(ctx)
+	defer cancelRun()
+	heartbeatStop := make(chan struct{})
+	heartbeatDone := make(chan struct{})
+	heartbeatErr := make(chan error, 1)
+	go func() {
+		defer close(heartbeatDone)
+		ticker := time.NewTicker(index.ScanHeartbeatInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-heartbeatStop:
+				return
+			case <-ticker.C:
+				if err := idx.HeartbeatScan(run.ID); err != nil {
+					heartbeatErr <- err
+					cancelRun()
+					return
+				}
+			}
+		}
+	}()
+	heartbeatStopped := false
+	stopHeartbeat := func() {
+		if heartbeatStopped {
+			return
+		}
+		close(heartbeatStop)
+		<-heartbeatDone
+		heartbeatStopped = true
+	}
 	fail := func(cause error) (uint, error) {
+		stopHeartbeat()
+		select {
+		case heartbeatFailure := <-heartbeatErr:
+			cause = fmt.Errorf("scan heartbeat failed: %w", heartbeatFailure)
+		default:
+		}
 		if err := idx.FailScan(run.ID, cause); err != nil {
 			return run.ID, fmt.Errorf("%w; also failed to mark scan %d as failed: %v", cause, run.ID, err)
 		}
@@ -30,22 +77,31 @@ func Scan(idx *index.Index, paths []string) (uint, error) {
 	}
 
 	started := time.Now()
-	if err := scanDirectories(idx, run.ID, paths); err != nil {
+	if err := scanDirectories(runCtx, idx, run.ID, paths); err != nil {
 		return fail(err)
 	}
 	walkDuration := time.Since(started)
 
 	started = time.Now()
-	if err := Index(idx, run.ID); err != nil {
+	if err := IndexContext(runCtx, idx, run.ID); err != nil {
 		return fail(err)
 	}
 	indexDuration := time.Since(started)
 
 	started = time.Now()
-	if err := Analyze(idx, run.ID); err != nil {
+	if err := AnalyzeContext(runCtx, idx, run.ID); err != nil {
 		return fail(err)
 	}
 	compareDuration := time.Since(started)
+	stopHeartbeat()
+	select {
+	case heartbeatFailure := <-heartbeatErr:
+		return fail(fmt.Errorf("scan heartbeat failed: %w", heartbeatFailure))
+	default:
+	}
+	if err := runCtx.Err(); err != nil {
+		return fail(err)
+	}
 	if err := idx.CompleteScan(run.ID); err != nil {
 		return fail(err)
 	}
@@ -61,14 +117,14 @@ func Scan(idx *index.Index, paths []string) (uint, error) {
 	return run.ID, nil
 }
 
-func scanDirectories(idx *index.Index, scanID uint, paths []string) error {
+func scanDirectories(ctx context.Context, idx *index.Index, scanID uint, paths []string) error {
 	return runProgressStage(
 		"Scanning directories",
 		0,
 		scanner.GetProccessedCnt,
 		scanner.GetCurrentPath,
 		func() error {
-			if err := scanner.Scan(idx, nil, scanID, paths); err != nil {
+			if err := scanner.ScanContext(ctx, idx, nil, scanID, paths); err != nil {
 				return fmt.Errorf("failed to scan: %w", err)
 			}
 			return nil
@@ -78,6 +134,10 @@ func scanDirectories(idx *index.Index, scanID uint, paths []string) error {
 
 // Index refreshes filesystem metadata and sampled fingerprints for a scan's files.
 func Index(idx *index.Index, scanID uint) error {
+	return IndexContext(context.Background(), idx, scanID)
+}
+
+func IndexContext(ctx context.Context, idx *index.Index, scanID uint) error {
 	fc, err := idx.GetScanFilesCount(scanID)
 	if err != nil {
 		return fmt.Errorf("failed to get files count: %w", err)
@@ -89,7 +149,7 @@ func Index(idx *index.Index, scanID uint) error {
 		indexer.GetProccessedCnt,
 		indexer.GetCurrentPath,
 		func() error {
-			if err := indexer.ProcessIndex(idx, scanID, nil); err != nil {
+			if err := indexer.ProcessIndexContext(ctx, idx, scanID, nil); err != nil {
 				return fmt.Errorf("failed to index: %w", err)
 			}
 			return nil
@@ -98,13 +158,17 @@ func Index(idx *index.Index, scanID uint) error {
 }
 
 func Analyze(idx *index.Index, scanID uint) error {
+	return AnalyzeContext(context.Background(), idx, scanID)
+}
+
+func AnalyzeContext(ctx context.Context, idx *index.Index, scanID uint) error {
 	return runProgressStage(
 		"Comparing records",
 		0,
 		comparator.GetProccessedCnt,
 		comparator.GetCurrentPath,
 		func() error {
-			if err := comparator.Compare(idx, scanID, nil); err != nil {
+			if err := comparator.CompareContext(ctx, idx, scanID, nil); err != nil {
 				return fmt.Errorf("failed to compare: %w", err)
 			}
 			return nil

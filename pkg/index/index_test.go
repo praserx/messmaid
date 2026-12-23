@@ -25,7 +25,7 @@ func TestNew(t *testing.T) {
 	assert.NoError(t, err)
 	assert.NotNil(t, idx)
 	var migration SchemaMigration
-	assert.NoError(t, idx.DB.First(&migration).Error)
+	assert.NoError(t, idx.DB.Order("version DESC").First(&migration).Error)
 	assert.Equal(t, SchemaVersion, migration.Version)
 }
 
@@ -78,6 +78,71 @@ func TestScanLifecycleAndRoots(t *testing.T) {
 	assert.NoError(t, err)
 	assert.Equal(t, ScanStatusCompleted, completed.Status)
 	assert.NotNil(t, completed.CompletedAt)
+}
+
+func TestRecoverStaleScansMarksOnlyExpiredRunsFailed(t *testing.T) {
+	idx := setupTestDB(t)
+	stale, err := idx.StartScan(nil)
+	assert.NoError(t, err)
+	active, err := idx.StartScan(nil)
+	assert.NoError(t, err)
+	assert.NoError(t, idx.DB.Model(&ScanRun{}).Where("id = ?", stale.ID).
+		Update("last_heartbeat_at", time.Now().Add(-3*StaleScanTimeout)).Error)
+
+	runs, err := idx.ListScans()
+	assert.NoError(t, err)
+	assert.Len(t, runs, 2)
+	loadedStale, err := idx.GetScan(stale.ID)
+	assert.NoError(t, err)
+	assert.Equal(t, ScanStatusFailed, loadedStale.Status)
+	assert.Contains(t, loadedStale.Error, "heartbeat expired")
+	loadedActive, err := idx.GetScan(active.ID)
+	assert.NoError(t, err)
+	assert.Equal(t, ScanStatusRunning, loadedActive.Status)
+}
+
+func TestPruneCompletedScansKeepsNewestAndLeavesOtherStatuses(t *testing.T) {
+	idx := setupTestDB(t)
+	legacySimilarity := SimilarityFinding{IDx: "legacy-a", IDy: "legacy-b", Score: 6}
+	assert.NoError(t, idx.AddSimilarityFinding(legacySimilarity))
+	completed := make([]ScanRun, 3)
+	for i := range completed {
+		run, err := idx.StartScan([]string{"/library"})
+		assert.NoError(t, err)
+		completed[i] = run
+		assert.NoError(t, idx.SaveScanFile(ScanFile{ScanID: run.ID, Path: fmt.Sprintf("/library/%d.jpg", i), FileID: fmt.Sprintf("file-%d", i)}))
+		assert.NoError(t, idx.AddScanFinding(ScanFinding{ScanID: run.ID, IDx: fmt.Sprintf("x-%d", i), IDy: fmt.Sprintf("y-%d", i), Score: 6}))
+		assert.NoError(t, idx.CompleteScan(run.ID))
+	}
+	failed, err := idx.StartScan(nil)
+	assert.NoError(t, err)
+	assert.NoError(t, idx.FailScan(failed.ID, errors.New("test failure")))
+	running, err := idx.StartScan(nil)
+	assert.NoError(t, err)
+
+	pruned, err := idx.PruneCompletedScans(1)
+	assert.NoError(t, err)
+	assert.Equal(t, 2, pruned)
+	if _, err := idx.GetScan(completed[0].ID); !errors.Is(err, gorm.ErrRecordNotFound) {
+		t.Fatalf("old completed scan lookup error = %v, want record not found", err)
+	}
+	if _, err := idx.GetScan(completed[1].ID); !errors.Is(err, gorm.ErrRecordNotFound) {
+		t.Fatalf("old completed scan lookup error = %v, want record not found", err)
+	}
+	for _, id := range []uint{completed[2].ID, failed.ID, running.ID} {
+		if _, err := idx.GetScan(id); err != nil {
+			t.Errorf("kept scan %d could not be loaded: %v", id, err)
+		}
+	}
+	files, err := idx.GetScanFiles(completed[2].ID)
+	assert.NoError(t, err)
+	assert.Len(t, files, 1)
+	findings, err := idx.ListScanFindings(completed[2].ID)
+	assert.NoError(t, err)
+	assert.Len(t, findings, 1)
+	legacyFindings, err := idx.ListAllSimilarities()
+	assert.NoError(t, err)
+	assert.Equal(t, []SimilarityFinding{legacySimilarity}, legacyFindings)
 }
 
 func TestDiffScansByPathAcrossArbitraryRuns(t *testing.T) {
@@ -264,15 +329,45 @@ func TestSaveFile(t *testing.T) {
 	err := idx.SaveFile(file)
 	assert.NoError(t, err)
 
-	// Update the file
+	// A path-derived ID cannot be reused for a different path.
 	file.Path = "updated/path"
 	err = idx.SaveFile(file)
-	assert.NoError(t, err)
+	assert.ErrorContains(t, err, "file ID collision")
 
-	// Retrieve the updated file
+	// The original record remains intact.
 	result, err := idx.GetFileByID(file.ID)
 	assert.NoError(t, err)
-	assert.Equal(t, "updated/path", result.Path)
+	assert.Equal(t, "sample/path", result.Path)
+}
+
+func TestGetFileIDUsesNormalizedAbsolutePath(t *testing.T) {
+	absolute, err := filepath.Abs("sample/../sample/path")
+	assert.NoError(t, err)
+	assert.Equal(t, GetFileID("sample/path"), GetFileID(absolute))
+}
+
+func TestSaveFilesRejectsFileIDCollision(t *testing.T) {
+	idx := setupTestDB(t)
+	assert.NoError(t, idx.SaveFile(FileMetadata{ID: "shared-id", Path: "/library/first.jpg"}))
+	err := idx.SaveFiles([]FileMetadata{{ID: "shared-id", Path: "/library/second.jpg"}})
+	assert.ErrorContains(t, err, "file ID collision")
+	file, getErr := idx.GetFileByID("shared-id")
+	assert.NoError(t, getErr)
+	assert.Equal(t, "/library/first.jpg", file.Path)
+}
+
+func TestSaveFilesRejectsConflictingPathsForOneIDInBatch(t *testing.T) {
+	idx := setupTestDB(t)
+	err := idx.SaveFiles([]FileMetadata{
+		{ID: "shared-id", Path: "/library/first.jpg"},
+		{ID: "shared-id", Path: "/library/second.jpg"},
+	})
+	assert.ErrorContains(t, err, "file ID collision")
+	assert.EqualValues(t, 0, func() int64 {
+		count, countErr := idx.GetFilesCount()
+		assert.NoError(t, countErr)
+		return count
+	}())
 }
 
 func TestBatchFileMethods(t *testing.T) {
@@ -332,7 +427,7 @@ func TestBatchFileMethods(t *testing.T) {
 }
 
 // Test UpdateFile function
-func TestUpdateFile(t *testing.T) {
+func TestUpdateFileRejectsPathIdentityChange(t *testing.T) {
 	idx := setupTestDB(t)
 
 	// Add a sample file
@@ -340,15 +435,15 @@ func TestUpdateFile(t *testing.T) {
 	err := idx.AddFile(file)
 	assert.NoError(t, err)
 
-	// Update the file
+	// A moved path gets a new file ID rather than changing identity in place.
 	file.Path = "updated/path"
 	err = idx.SaveFile(file)
-	assert.NoError(t, err)
+	assert.ErrorContains(t, err, "file ID collision")
 
-	// Retrieve the updated file
+	// The indexed path remains unchanged after rejection.
 	result, err := idx.GetFileByID(GetFileID("sample/path"))
 	assert.NoError(t, err)
-	assert.Equal(t, "updated/path", result.Path)
+	assert.Equal(t, "sample/path", result.Path)
 }
 
 // Test AddSimilarityFinding and DoesSimilarityFindingExists functions

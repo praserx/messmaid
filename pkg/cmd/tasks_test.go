@@ -1,11 +1,14 @@
 package main
 
 import (
+	"context"
 	"errors"
+	"os"
 	"sync"
 	"testing"
 
 	"github.com/jedib0t/go-pretty/v6/progress"
+	"github.com/praserx/messmaid/pkg/index"
 )
 
 func TestRunProgressStageReturnsWorkError(t *testing.T) {
@@ -43,6 +46,46 @@ func TestRunProgressStageReturnsSuccessAfterRenderStarts(t *testing.T) {
 		return nil
 	}); err != nil {
 		t.Fatalf("runProgressStageWithWriter() error = %v, want nil", err)
+	}
+}
+
+func TestScanContextCancellationMarksRunFailed(t *testing.T) {
+	idx, err := index.New(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	root := t.TempDir()
+	runID, err := ScanContext(ctx, idx, []string{root})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("ScanContext() error = %v, want context.Canceled", err)
+	}
+	run, getErr := idx.GetScan(runID)
+	if getErr != nil {
+		t.Fatal(getErr)
+	}
+	if run.Status != index.ScanStatusFailed {
+		t.Fatalf("scan status = %q, want failed", run.Status)
+	}
+}
+
+func TestScanContextFailsWhenRootCannotBeRead(t *testing.T) {
+	idx, err := index.New(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	missingRoot := t.TempDir() + string(os.PathSeparator) + "missing"
+	runID, err := ScanContext(context.Background(), idx, []string{missingRoot})
+	if err == nil {
+		t.Fatal("ScanContext() should fail for a missing root")
+	}
+	run, getErr := idx.GetScan(runID)
+	if getErr != nil {
+		t.Fatal(getErr)
+	}
+	if run.Status != index.ScanStatusFailed {
+		t.Fatalf("scan status = %q, want failed", run.Status)
 	}
 }
 

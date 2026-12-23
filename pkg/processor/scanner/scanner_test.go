@@ -1,12 +1,15 @@
 package scanner
 
 import (
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
+	"strconv"
 	"sync"
 	"testing"
 
+	"github.com/cespare/xxhash"
 	"github.com/praserx/messmaid/pkg/console/progressbar"
 	"github.com/praserx/messmaid/pkg/index"
 )
@@ -110,6 +113,59 @@ func TestScanWalksRootAndCapturesSupportedMedia(t *testing.T) {
 	}
 }
 
+func TestScanSkipsSymlinkFilesAndDirectories(t *testing.T) {
+	databaseIndex, err := index.New(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := t.TempDir()
+	realDir := filepath.Join(root, "real")
+	if err := os.Mkdir(realDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	mediaPath := filepath.Join(realDir, "photo.jpg")
+	if err := os.WriteFile(mediaPath, []byte("image fixture"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(mediaPath, filepath.Join(root, "linked.jpg")); err != nil {
+		t.Skipf("symlink creation unavailable: %v", err)
+	}
+	if err := os.Symlink(realDir, filepath.Join(root, "linked-dir")); err != nil {
+		t.Skipf("directory symlink creation unavailable: %v", err)
+	}
+	run, err := databaseIndex.StartScan([]string{root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := Scan(databaseIndex, nil, run.ID, []string{root}); err != nil {
+		t.Fatal(err)
+	}
+	files, err := databaseIndex.GetScanFiles(run.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(files) != 1 || files[0].Path != mediaPath {
+		t.Fatalf("scan observations = %+v, want only %q", files, mediaPath)
+	}
+}
+
+func TestScanContextStopsWhenCanceled(t *testing.T) {
+	databaseIndex, err := index.New(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	run, err := databaseIndex.StartScan(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	err = ScanContext(ctx, databaseIndex, nil, run.ID, []string{"/not-walked"})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("ScanContext() error = %v, want context.Canceled", err)
+	}
+}
+
 func TestScanReusesLegacyRelativePathRecord(t *testing.T) {
 	databaseIndex, err := index.New(":memory:")
 	if err != nil {
@@ -128,7 +184,7 @@ func TestScanReusesLegacyRelativePathRecord(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	legacyID := index.GetFileID(legacyPath)
+	legacyID := strconv.FormatUint(xxhash.Sum64String(legacyPath), 10)
 	if err := databaseIndex.AddFile(index.FileMetadata{ID: legacyID, Path: legacyPath, Hash: "legacy-fingerprint"}); err != nil {
 		t.Fatal(err)
 	}

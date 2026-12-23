@@ -1,7 +1,10 @@
 package main
 
 import (
+	"context"
 	"os"
+	"os/signal"
+	"syscall"
 
 	"github.com/praserx/messmaid/pkg/logger"
 	"github.com/praserx/messmaid/pkg/version"
@@ -30,6 +33,7 @@ func setupApp() *cli.App {
 			&commandExplore,
 			&commandScans,
 			&commandDiff,
+			&commandPrune,
 			&commandFlush,
 		},
 		Action: func(c *cli.Context) error {
@@ -41,7 +45,9 @@ func setupApp() *cli.App {
 
 func main() {
 	app := setupApp()
-	if err := app.Run(os.Args); err != nil {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	if err := app.RunContext(ctx, os.Args); err != nil {
 		logger.Errorf("fatal error: %s", err.Error())
 		os.Exit(1)
 	}

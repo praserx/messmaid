@@ -44,7 +44,7 @@ type migration struct {
 }
 
 var migrations = []migration{{
-	version: SchemaVersion,
+	version: 1,
 	apply: func(db *gorm.DB) error {
 		return db.AutoMigrate(
 			&Schema{},
@@ -55,6 +55,11 @@ var migrations = []migration{{
 			&ScanFile{},
 			&ScanFinding{},
 		)
+	},
+}, {
+	version: 2,
+	apply: func(db *gorm.DB) error {
+		return db.AutoMigrate(&ScanRun{})
 	},
 }}
 
@@ -87,18 +92,21 @@ func applyMigrations(db *gorm.DB) error {
 
 // StartScan creates a running scan and stores its normalized roots.
 func (i *Index) StartScan(roots []string) (ScanRun, error) {
-	run := ScanRun{StartedAt: time.Now(), Status: ScanStatusRunning}
+	if _, err := i.RecoverStaleScans(time.Now().Add(-StaleScanTimeout)); err != nil {
+		return ScanRun{}, err
+	}
+	now := time.Now()
+	run := ScanRun{StartedAt: now, LastHeartbeatAt: now, Status: ScanStatusRunning}
 	err := i.DB.Transaction(func(tx *gorm.DB) error {
 		if err := tx.Create(&run).Error; err != nil {
 			return err
 		}
 		seenRoots := make(map[string]struct{}, len(roots))
 		for _, root := range roots {
-			absolute, err := filepath.Abs(root)
+			normalized, err := NormalizePath(root)
 			if err != nil {
 				return fmt.Errorf("cannot resolve scan root %q: %w", root, err)
 			}
-			normalized := filepath.Clean(absolute)
 			if _, exists := seenRoots[normalized]; exists {
 				continue
 			}
@@ -113,6 +121,38 @@ func (i *Index) StartScan(roots []string) (ScanRun, error) {
 		return ScanRun{}, fmt.Errorf("failed to start scan: %w", err)
 	}
 	return run, nil
+}
+
+// HeartbeatScan refreshes the liveness timestamp for a running scan.
+func (i *Index) HeartbeatScan(id uint) error {
+	result := i.DB.Model(&ScanRun{}).
+		Where("id = ? AND status = ?", id, ScanStatusRunning).
+		Update("last_heartbeat_at", time.Now())
+	if result.Error != nil {
+		return fmt.Errorf("failed to update heartbeat for scan %d: %w", id, result.Error)
+	}
+	if result.RowsAffected != 1 {
+		return fmt.Errorf("scan %d is not running", id)
+	}
+	return nil
+}
+
+// RecoverStaleScans marks running scans with no heartbeat before staleBefore
+// as failed. Callers choose a threshold long enough to exceed their heartbeat
+// interval.
+func (i *Index) RecoverStaleScans(staleBefore time.Time) (int64, error) {
+	now := time.Now()
+	result := i.DB.Model(&ScanRun{}).
+		Where("status = ? AND last_heartbeat_at < ?", ScanStatusRunning, staleBefore).
+		Updates(map[string]any{
+			"status":       ScanStatusFailed,
+			"completed_at": now,
+			"error":        "scan interrupted; heartbeat expired",
+		})
+	if result.Error != nil {
+		return 0, fmt.Errorf("failed to recover stale scans: %w", result.Error)
+	}
+	return result.RowsAffected, nil
 }
 
 // CompleteScan marks a scan as eligible for comparisons.
@@ -158,11 +198,45 @@ func (i *Index) GetScan(id uint) (ScanRun, error) {
 }
 
 func (i *Index) ListScans() ([]ScanRun, error) {
+	if _, err := i.RecoverStaleScans(time.Now().Add(-StaleScanTimeout)); err != nil {
+		return nil, err
+	}
 	var runs []ScanRun
 	if err := i.DB.Order("id DESC").Find(&runs).Error; err != nil {
 		return nil, fmt.Errorf("failed to list scans: %w", err)
 	}
 	return runs, nil
+}
+
+// PruneCompletedScans removes completed snapshots older than the newest keep
+// runs. Failed scans remain in history, and running scans are never touched.
+func (i *Index) PruneCompletedScans(keep int) (int, error) {
+	if keep < 0 {
+		return 0, fmt.Errorf("scan retention count cannot be negative")
+	}
+	var expired []ScanRun
+	if err := i.DB.Where("status = ?", ScanStatusCompleted).
+		Order("id DESC").Offset(keep).Find(&expired).Error; err != nil {
+		return 0, fmt.Errorf("failed to find completed scans to prune: %w", err)
+	}
+	if len(expired) == 0 {
+		return 0, nil
+	}
+	ids := make([]uint, 0, len(expired))
+	for _, run := range expired {
+		ids = append(ids, run.ID)
+	}
+	if err := i.DB.Transaction(func(tx *gorm.DB) error {
+		for _, model := range []any{&ScanFinding{}, &ScanFile{}, &ScanRoot{}} {
+			if err := tx.Where("scan_id IN ?", ids).Delete(model).Error; err != nil {
+				return err
+			}
+		}
+		return tx.Where("id IN ?", ids).Delete(&ScanRun{}).Error
+	}); err != nil {
+		return 0, fmt.Errorf("failed to prune completed scans: %w", err)
+	}
+	return len(ids), nil
 }
 
 func (i *Index) GetScanRoots(scanID uint) ([]ScanRoot, error) {
@@ -461,11 +535,36 @@ func (i *Index) GetFilesCount() (int64, error) {
 
 // SaveFile updates an existing file in the database.
 func (i *Index) SaveFile(file FileMetadata) error {
-	result := i.DB.Save(&file)
-	if result.Error != nil {
-		return fmt.Errorf("failed to update file: %w", result.Error)
+	if err := i.DB.Transaction(func(tx *gorm.DB) error {
+		if err := ensureFileIDPath(tx, file); err != nil {
+			return err
+		}
+		return tx.Save(&file).Error
+	}); err != nil {
+		return fmt.Errorf("failed to save file %s: %w", file.Path, err)
 	}
 	return nil
+}
+
+func ensureFileIDPath(tx *gorm.DB, file FileMetadata) error {
+	var existing FileMetadata
+	err := tx.Select("id", "path").First(&existing, "id = ?", file.ID).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if existing.Path != file.Path && !sameNormalizedPath(existing.Path, file.Path) {
+		return fmt.Errorf("file ID collision for %s: already belongs to %q, cannot assign to %q", file.ID, existing.Path, file.Path)
+	}
+	return nil
+}
+
+func sameNormalizedPath(first, second string) bool {
+	normalizedFirst, firstErr := NormalizePath(first)
+	normalizedSecond, secondErr := NormalizePath(second)
+	return firstErr == nil && secondErr == nil && normalizedFirst == normalizedSecond
 }
 
 // SaveFiles inserts or updates a batch of indexed files.
@@ -474,6 +573,34 @@ func (i *Index) SaveFiles(files []FileMetadata) error {
 		return nil
 	}
 	if err := i.DB.Transaction(func(tx *gorm.DB) error {
+		seenPathsByID := make(map[string]string, len(files))
+		for start := 0; start < len(files); start += 500 {
+			end := start + 500
+			if end > len(files) {
+				end = len(files)
+			}
+			ids := make([]string, 0, end-start)
+			for _, file := range files[start:end] {
+				ids = append(ids, file.ID)
+			}
+			var existing []FileMetadata
+			if err := tx.Select("id", "path").Where("id IN ?", ids).Find(&existing).Error; err != nil {
+				return err
+			}
+			pathByID := make(map[string]string, len(existing))
+			for _, file := range existing {
+				pathByID[file.ID] = file.Path
+			}
+			for _, file := range files[start:end] {
+				if previousPath, found := seenPathsByID[file.ID]; found && previousPath != file.Path && !sameNormalizedPath(previousPath, file.Path) {
+					return fmt.Errorf("file ID collision for %s: batch assigns it to both %q and %q", file.ID, previousPath, file.Path)
+				}
+				seenPathsByID[file.ID] = file.Path
+				if existingPath, found := pathByID[file.ID]; found && existingPath != file.Path && !sameNormalizedPath(existingPath, file.Path) {
+					return fmt.Errorf("file ID collision for %s: already belongs to %q, cannot assign to %q", file.ID, existingPath, file.Path)
+				}
+			}
+		}
 		return tx.Clauses(clause.OnConflict{
 			Columns: []clause.Column{{Name: "id"}},
 			DoUpdates: clause.AssignmentColumns([]string{

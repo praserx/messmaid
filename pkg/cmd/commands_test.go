@@ -26,3 +26,28 @@ func TestFormatDiffDetailsForAddition(t *testing.T) {
 		t.Fatalf("formatDiffDetails() = %q, want %q", got, want)
 	}
 }
+
+func TestScoreMeetsMinimumIsInclusive(t *testing.T) {
+	if !scoreMeetsMinimum(6, 6) {
+		t.Fatal("score at the threshold should be included")
+	}
+	if scoreMeetsMinimum(5, 6) {
+		t.Fatal("score below the threshold should be excluded")
+	}
+	if !scoreMeetsMinimum(1, 0) {
+		t.Fatal("zero threshold should include every stored non-zero finding")
+	}
+}
+
+func TestValidateSimilarityScore(t *testing.T) {
+	for _, score := range []int{0, 6, 12} {
+		if err := validateSimilarityScore(score); err != nil {
+			t.Errorf("validateSimilarityScore(%d) returned %v", score, err)
+		}
+	}
+	for _, score := range []int{-1, 13} {
+		if err := validateSimilarityScore(score); err == nil {
+			t.Errorf("validateSimilarityScore(%d) should fail", score)
+		}
+	}
+}

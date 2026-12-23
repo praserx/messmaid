@@ -56,6 +56,14 @@ messmaid diff 1 2
 
 Diffs match files by their normalized path. A file at a new path is reported as an addition, and its old path as a removal. Additions and removals are reported only when the path was within the other scan's roots. Failed scans are kept in the history but cannot be used for diffs. A process interruption can leave a scan marked as running.
 
+A moved file is reported as a removal at its old path and an addition at its
+new path. MessMaid does not follow symbolic links; symlinked files and
+directories are skipped. A traversal, file read, or media probe error fails the
+whole scan, and the partial run remains in history. Pressing Ctrl-C cancels the
+active scan and marks it failed. If the process is killed before it can record
+failure, the next scan or `scans` command marks runs without a heartbeat for two
+minutes as failed.
+
 Explore similar-file results and filter them by minimum file size with decimal
 units (`KB`, `MB`, `GB`, `TB`) or binary units (`KiB`, `MiB`, `GiB`, `TiB`):
 
@@ -65,6 +73,29 @@ messmaid explore --min-size 1GB
 
 Both files in a similarity match must meet the inclusive size threshold. Bare
 numbers are interpreted as bytes.
+
+Similarity scores are heuristic, not proof that two files are duplicates. The
+score combines basename, size, duration for audio/video, and a sampled
+fingerprint made from the first and last 128 bytes. The sample is not a full
+content hash, and MessMaid does not currently do perceptual image, video, or
+audio matching. A matching basename and fingerprint each add 3 points. Equal
+sizes add 3, differences up to 10 bytes add 2, and differences over 10 but
+below 100 bytes add 1. For audio and video, equal durations add 3, differences
+up to 0.5 seconds add 2, and differences over 0.5 but below 3 seconds add 1.
+The maximum score is 12.
+`--similarity-score` filters `explore` output inclusively from 0 through 12;
+scans retain all nonzero candidate scores. Use `messmaid explore --similarity-score 6`
+to show matches scoring at least 6.
+
+Use `prune` to keep the newest 10 completed snapshots by default. Change the
+retention count with:
+
+```sh
+messmaid prune --keep-scans 25
+```
+
+`--keep-scans 0` removes every completed snapshot. Failed and running scan
+records are preserved.
 
 The command line interface is the supported entry point. Go package API
 examples will be added once that API has a stable public contract.

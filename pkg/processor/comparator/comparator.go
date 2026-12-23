@@ -1,6 +1,7 @@
 package comparator
 
 import (
+	"context"
 	"errors"
 	"math"
 	"sort"
@@ -54,8 +55,20 @@ func GetProccessedCnt() int64 {
 // Returns:
 // - error: An error if any occurs during the comparison process.
 func Compare(idx *index.Index, scanID uint, wg *sync.WaitGroup) error {
+	return CompareContext(context.Background(), idx, scanID, wg)
+}
+
+// CompareContext compares candidate pairs until all work finishes or ctx is
+// canceled.
+func CompareContext(ctx context.Context, idx *index.Index, scanID uint, wg *sync.WaitGroup) error {
 	if wg != nil {
 		defer wg.Done()
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	status.Mutex.Lock()
 	status.File = ""
@@ -67,7 +80,14 @@ func Compare(idx *index.Index, scanID uint, wg *sync.WaitGroup) error {
 		return err
 	}
 
-	for _, pair := range candidatePairs(files) {
+	pairs, err := candidatePairsContext(ctx, files)
+	if err != nil {
+		return err
+	}
+	for _, pair := range pairs {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		fx, fy := files[pair.first], files[pair.second]
 		status.Mutex.Lock()
 		status.File = fx.Path
@@ -119,6 +139,14 @@ type matchGroupKey struct {
 // non-zero score. This avoids checking and persisting the overwhelmingly
 // common zero-score pairs for large libraries.
 func candidatePairs(files []index.ScanFile) []filePair {
+	pairs, _ := candidatePairsContext(context.Background(), files)
+	return pairs
+}
+
+func candidatePairsContext(ctx context.Context, files []index.ScanFile) ([]filePair, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	pairs := make(map[filePair]struct{})
 	add := func(first, second int) {
 		if first > second {
@@ -131,30 +159,43 @@ func candidatePairs(files []index.ScanFile) []filePair {
 	byHash := make(map[matchGroupKey][]int)
 	byMediaType := make(map[string][]int)
 	for i, file := range files {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		byMediaType[file.MediaType] = append(byMediaType[file.MediaType], i)
-		byName[matchGroupKey{mediaType: file.MediaType, value: file.Name}] = append(byName[matchGroupKey{mediaType: file.MediaType, value: file.Name}], i)
-		byHash[matchGroupKey{mediaType: file.MediaType, value: file.Hash}] = append(byHash[matchGroupKey{mediaType: file.MediaType, value: file.Hash}], i)
+		if file.Name != "" {
+			byName[matchGroupKey{mediaType: file.MediaType, value: file.Name}] = append(byName[matchGroupKey{mediaType: file.MediaType, value: file.Name}], i)
+		}
+		if file.Hash != "" {
+			byHash[matchGroupKey{mediaType: file.MediaType, value: file.Hash}] = append(byHash[matchGroupKey{mediaType: file.MediaType, value: file.Hash}], i)
+		}
 	}
 	for _, groups := range []map[matchGroupKey][]int{byName, byHash} {
 		for _, indices := range groups {
-			addGroupPairs(indices, add)
+			if err := addGroupPairs(ctx, indices, add); err != nil {
+				return nil, err
+			}
 		}
 	}
 
 	for mediaType, indices := range byMediaType {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		sortedBySize := append([]int(nil), indices...)
 		sort.Slice(sortedBySize, func(i, j int) bool {
 			return files[sortedBySize[i]].Size < files[sortedBySize[j]].Size
 		})
 		for i, first := range sortedBySize {
 			for _, second := range sortedBySize[i+1:] {
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
 				diff := math.Abs(float64(files[first].Size) - float64(files[second].Size))
 				if diff >= 100 {
 					break
 				}
-				if diff != 10 {
-					add(first, second)
-				}
+				add(first, second)
 			}
 		}
 
@@ -164,7 +205,7 @@ func candidatePairs(files []index.ScanFile) []filePair {
 		sortedByDuration := make([]int, 0, len(indices))
 		for _, index := range indices {
 			duration := files[index].Duration
-			if !math.IsNaN(duration) && !math.IsInf(duration, 0) {
+			if duration > 0 && !math.IsNaN(duration) && !math.IsInf(duration, 0) {
 				sortedByDuration = append(sortedByDuration, index)
 			}
 		}
@@ -173,12 +214,12 @@ func candidatePairs(files []index.ScanFile) []filePair {
 		})
 		for i, first := range sortedByDuration {
 			for _, second := range sortedByDuration[i+1:] {
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
 				diff := files[second].Duration - files[first].Duration
 				if diff >= 3 {
 					break
-				}
-				if diff == 0.5 {
-					continue
 				}
 				add(first, second)
 			}
@@ -187,6 +228,9 @@ func candidatePairs(files []index.ScanFile) []filePair {
 
 	ordered := make([]filePair, 0, len(pairs))
 	for pair := range pairs {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		ordered = append(ordered, pair)
 	}
 	sort.Slice(ordered, func(i, j int) bool {
@@ -195,15 +239,22 @@ func candidatePairs(files []index.ScanFile) []filePair {
 		}
 		return ordered[i].first < ordered[j].first
 	})
-	return ordered
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return ordered, nil
 }
 
-func addGroupPairs(indices []int, add func(int, int)) {
+func addGroupPairs(ctx context.Context, indices []int, add func(int, int)) error {
 	for i, first := range indices {
 		for _, second := range indices[i+1:] {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			add(first, second)
 		}
 	}
+	return nil
 }
 
 // computeNameMatch compares the names of two media files and returns an integer
@@ -218,7 +269,7 @@ func addGroupPairs(indices []int, add func(int, int)) {
 // Returns:
 // - int: An integer indicating the match result (MatchExact, MatchNone).
 func computeNameMatch(nx, ny string) int {
-	if nx == ny {
+	if nx != "" && nx == ny {
 		return index.MatchExact
 	}
 
@@ -247,7 +298,7 @@ func computeSizeMatch(sx, sy int64) int {
 
 	if sx == sy {
 		return index.MatchExact
-	} else if diff > EXACT && diff < HIGH {
+	} else if diff > EXACT && diff <= HIGH {
 		return index.MatchHigh
 	} else if diff > HIGH && diff < LOW {
 		return index.MatchLow
@@ -274,11 +325,14 @@ func computeDurationMatch(dx, dy float64) int {
 		LOW   = 3
 	)
 
+	if dx <= 0 || dy <= 0 || math.IsNaN(dx) || math.IsNaN(dy) || math.IsInf(dx, 0) || math.IsInf(dy, 0) {
+		return index.MatchNone
+	}
 	diff := math.Abs(dx - dy)
 
 	if dx == dy {
 		return index.MatchExact
-	} else if diff > EXACT && diff < HIGH {
+	} else if diff > EXACT && diff <= HIGH {
 		return index.MatchHigh
 	} else if diff > HIGH && diff < LOW {
 		return index.MatchLow
@@ -299,7 +353,7 @@ func computeDurationMatch(dx, dy float64) int {
 // Returns:
 // - An integer representing the match result.
 func computeHashMatch(hx, hy string) int {
-	if hx == hy {
+	if hx != "" && hx == hy {
 		return index.MatchExact
 	}
 	return index.MatchNone

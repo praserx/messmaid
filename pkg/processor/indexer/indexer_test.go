@@ -157,7 +157,7 @@ func TestUpdateFileMetadataKeepsSampledFingerprintBehavior(t *testing.T) {
 	}
 	var sampled []byte
 	sampled = append(sampled, content[:128]...)
-	sampled = append(sampled, content[len(content)-129:len(content)-1]...)
+	sampled = append(sampled, content[len(content)-128:]...)
 	wantHashBytes := md5.Sum(sampled)
 	wantHash := hex.EncodeToString(wantHashBytes[:])
 	if updated.Hash != wantHash {

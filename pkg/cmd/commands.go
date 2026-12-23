@@ -38,7 +38,6 @@ var commandScan = cli.Command{
 	Usage: "scan directories, index files, and analyze file similarities",
 	Flags: []cli.Flag{
 		flagIndexFile,
-		flagSimilarityScore,
 	},
 	Action: func(c *cli.Context) error {
 		var err error
@@ -58,7 +57,7 @@ var commandScan = cli.Command{
 			paths = append(paths, c.Args().Get(i))
 		}
 
-		scanID, err := Scan(idx, paths)
+		scanID, err := ScanContext(c.Context, idx, paths)
 		if err != nil {
 			return err
 		}
@@ -97,6 +96,10 @@ var commandExplore = cli.Command{
 		if err != nil {
 			return fmt.Errorf("invalid --min-size: %w", err)
 		}
+		minScore := c.Int("similarity-score")
+		if err := validateSimilarityScore(minScore); err != nil {
+			return err
+		}
 
 		idx, err = index.New(c.String("index"))
 		if err != nil {
@@ -107,6 +110,10 @@ var commandExplore = cli.Command{
 		t.SetOutputMirror(os.Stdout)
 		t.AppendHeader(table.Row{"Rate", "ID", "Size", "Path"})
 
+		runs, err := idx.ListScans()
+		if err != nil {
+			return err
+		}
 		latest, err := idx.GetLatestCompletedScan()
 		if err == nil {
 			findings, err := idx.ListScanFindings(latest.ID)
@@ -114,7 +121,7 @@ var commandExplore = cli.Command{
 				return err
 			}
 			for _, finding := range findings {
-				if finding.Score <= 5 {
+				if !scoreMeetsMinimum(finding.Score, minScore) {
 					continue
 				}
 				x, err := idx.GetScanFileByID(latest.ID, finding.IDx)
@@ -131,7 +138,7 @@ var commandExplore = cli.Command{
 				appendSimilarityRows(t, finding.Score, x.FileID, x.Size, x.Path, y.FileID, y.Size, y.Path)
 				bytesTotal += x.Size
 			}
-		} else if errors.Is(err, gorm.ErrRecordNotFound) {
+		} else if errors.Is(err, gorm.ErrRecordNotFound) && len(runs) == 0 {
 			// Preserve access to similarity results from databases created before
 			// scan snapshots were introduced.
 			sims, err := idx.ListAllSimilarities()
@@ -139,7 +146,7 @@ var commandExplore = cli.Command{
 				return err
 			}
 			for _, sim := range sims {
-				if sim.Score <= 5 {
+				if !scoreMeetsMinimum(sim.Score, minScore) {
 					continue
 				}
 				rx, err := idx.GetFileByID(sim.IDx)
@@ -156,6 +163,8 @@ var commandExplore = cli.Command{
 				appendSimilarityRows(t, sim.Score, sim.IDx, rx.Size, rx.Path, sim.IDy, ry.Size, ry.Path)
 				bytesTotal += rx.Size
 			}
+		} else if errors.Is(err, gorm.ErrRecordNotFound) {
+			// There are scan records, but none has a completed snapshot to explore.
 		} else {
 			return err
 		}
@@ -165,6 +174,17 @@ var commandExplore = cli.Command{
 
 		return nil
 	},
+}
+
+func validateSimilarityScore(minimum int) error {
+	if minimum < 0 || minimum > 12 {
+		return fmt.Errorf("similarity score must be between 0 and 12")
+	}
+	return nil
+}
+
+func scoreMeetsMinimum(score, minimum int) bool {
+	return score >= minimum
 }
 
 func appendSimilarityRows(t table.Writer, score int, idX string, sizeX int64, pathX string, idY string, sizeY int64, pathY string) {
@@ -251,6 +271,28 @@ var commandDiff = cli.Command{
 			t.AppendRow(table.Row{"No changes", "", ""})
 		}
 		t.Render()
+		return nil
+	},
+}
+
+var commandPrune = cli.Command{
+	Name:  "prune",
+	Usage: "remove completed scan snapshots beyond the retention count",
+	Flags: []cli.Flag{flagIndexFile, flagKeepScans},
+	Action: func(c *cli.Context) error {
+		keep := c.Int("keep-scans")
+		if keep < 0 {
+			return fmt.Errorf("--keep-scans cannot be negative")
+		}
+		idx, err := index.New(c.String("index"))
+		if err != nil {
+			return fmt.Errorf("cannot open index file: %w", err)
+		}
+		pruned, err := idx.PruneCompletedScans(keep)
+		if err != nil {
+			return err
+		}
+		fmt.Printf("Pruned %d completed scan snapshots; kept %d\n", pruned, keep)
 		return nil
 	},
 }

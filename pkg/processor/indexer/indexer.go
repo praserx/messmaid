@@ -52,8 +52,20 @@ func GetProccessedCnt() int64 {
 }
 
 func ProcessIndex(idx *index.Index, scanID uint, wg *sync.WaitGroup) error {
+	return ProcessIndexContext(context.Background(), idx, scanID, wg)
+}
+
+// ProcessIndexContext refreshes scan metadata and stops scheduling file work
+// after cancellation. A currently running ffprobe is canceled through ctx.
+func ProcessIndexContext(ctx context.Context, idx *index.Index, scanID uint, wg *sync.WaitGroup) error {
 	if wg != nil {
 		defer wg.Done()
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	status.Mutex.Lock()
 	status.File = ""
@@ -87,6 +99,8 @@ func ProcessIndex(idx *index.Index, scanID uint, wg *sync.WaitGroup) error {
 	}
 
 	workers := indexWorkerCount(len(files))
+	workerCtx, cancelWorkers := context.WithCancel(ctx)
+	defer cancelWorkers()
 	jobs := make(chan index.ScanFile, workers)
 	results := make(chan indexResult, workers)
 	var workerGroup sync.WaitGroup
@@ -94,17 +108,35 @@ func ProcessIndex(idx *index.Index, scanID uint, wg *sync.WaitGroup) error {
 	for worker := 0; worker < workers; worker++ {
 		go func() {
 			defer workerGroup.Done()
-			for observation := range jobs {
-				file, err := updateFileMetadata(filesByID[observation.FileID])
-				results <- indexResult{file: file, err: err}
+			for {
+				select {
+				case <-workerCtx.Done():
+					return
+				case observation, ok := <-jobs:
+					if !ok {
+						return
+					}
+					file, err := updateFileMetadataContext(workerCtx, filesByID[observation.FileID])
+					select {
+					case results <- indexResult{file: file, err: err}:
+					case <-workerCtx.Done():
+						return
+					}
+				}
 			}
 		}()
 	}
 	go func() {
+		defer close(jobs)
 		for _, observation := range files {
-			jobs <- observation
+			select {
+			case jobs <- observation:
+			case <-workerCtx.Done():
+				return
+			}
 		}
-		close(jobs)
+	}()
+	go func() {
 		workerGroup.Wait()
 		close(results)
 	}()
@@ -131,6 +163,7 @@ func ProcessIndex(idx *index.Index, scanID uint, wg *sync.WaitGroup) error {
 		if result.err != nil {
 			if firstErr == nil {
 				firstErr = result.err
+				cancelWorkers()
 			}
 			continue
 		}
@@ -154,11 +187,15 @@ func ProcessIndex(idx *index.Index, scanID uint, wg *sync.WaitGroup) error {
 		if len(metadataBatch) == indexWriteBatchSize {
 			if err := flushBatch(); err != nil {
 				firstErr = err
+				cancelWorkers()
 			}
 		}
 	}
 	if firstErr != nil {
 		return firstErr
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	return flushBatch()
 }
@@ -187,6 +224,13 @@ func indexWorkerCount(fileCount int) int {
 // fingerprint. Audio and video duration is probed only when that fingerprint
 // changes.
 func updateFileMetadata(file index.FileMetadata) (index.FileMetadata, error) {
+	return updateFileMetadataContext(context.Background(), file)
+}
+
+func updateFileMetadataContext(ctx context.Context, file index.FileMetadata) (index.FileMetadata, error) {
+	if err := ctx.Err(); err != nil {
+		return file, err
+	}
 	status.Mutex.Lock()
 	status.File = file.Path
 	status.Total++
@@ -198,6 +242,9 @@ func updateFileMetadata(file index.FileMetadata) (index.FileMetadata, error) {
 		return file, fmt.Errorf("cannot open file %s: %w", file.Path, err)
 	}
 	defer fd.Close()
+	if err := ctx.Err(); err != nil {
+		return file, err
+	}
 
 	info, err := fd.Stat()
 	if err != nil {
@@ -218,7 +265,7 @@ func updateFileMetadata(file index.FileMetadata) (index.FileMetadata, error) {
 	}
 
 	var fileEnd128 [128]byte
-	endOffset := info.Size() - 129
+	endOffset := info.Size() - 128
 	if endOffset < 0 {
 		endOffset = 0
 	}
@@ -236,7 +283,7 @@ func updateFileMetadata(file index.FileMetadata) (index.FileMetadata, error) {
 	newHash := hex.EncodeToString(hash[:])
 	if newHash != file.Hash {
 		if file.MediaType == "video" || file.MediaType == "audio" {
-			meta, err := ffprobe.GetProbeDataContext(context.Background(), file.Path)
+			meta, err := ffprobe.GetProbeDataContext(ctx, file.Path)
 			if err != nil {
 				logger.Errorf(fmt.Sprintf("cannot read file meta data: %v", err.Error()))
 				return file, fmt.Errorf("cannot probe file metadata %s: %w", file.Path, err)
@@ -245,6 +292,9 @@ func updateFileMetadata(file index.FileMetadata) (index.FileMetadata, error) {
 		}
 
 		file.Hash = newHash
+	}
+	if err := ctx.Err(); err != nil {
+		return file, err
 	}
 	return file, nil
 }

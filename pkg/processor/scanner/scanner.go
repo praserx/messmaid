@@ -1,6 +1,7 @@
 package scanner
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -87,8 +88,20 @@ func GetProccessedCnt() int64 {
 // returns without further processing. If the file has a recognized media extension, it is added
 // to the index. Any errors encountered while adding the file to the index are logged and returned.
 func Scan(indx *index.Index, wg *sync.WaitGroup, scanID uint, paths []string) error {
+	return ScanContext(context.Background(), indx, wg, scanID, paths)
+}
+
+// ScanContext walks the requested roots and stops between paths when ctx is
+// canceled. Any traversal or file metadata error fails the scan.
+func ScanContext(ctx context.Context, indx *index.Index, wg *sync.WaitGroup, scanID uint, paths []string) error {
 	if wg != nil {
 		defer wg.Done()
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 
 	idx = indx
@@ -104,23 +117,24 @@ func Scan(indx *index.Index, wg *sync.WaitGroup, scanID uint, paths []string) er
 		return err
 	}
 	for _, file := range knownFiles {
-		absolute, err := filepath.Abs(file.Path)
+		path, err := index.NormalizePath(file.Path)
 		if err != nil {
 			return fmt.Errorf("cannot resolve indexed path %q: %w", file.Path, err)
 		}
-		path := filepath.Clean(absolute)
 		_, exists := knownFilesByAbsPath[path]
-		if !exists || filepath.Clean(file.Path) == path {
+		if !exists || file.Path == path {
 			knownFilesByAbsPath[path] = file
 		}
 	}
 
 	for _, path := range paths {
-		absolute, err := filepath.Abs(path)
+		normalized, err := index.NormalizePath(path)
 		if err != nil {
 			return fmt.Errorf("cannot resolve path %q: %w", path, err)
 		}
-		if err := filepath.WalkDir(filepath.Clean(absolute), walkDir); err != nil {
+		if err := filepath.WalkDir(normalized, func(path string, entry fs.DirEntry, walkErr error) error {
+			return walkDirContext(ctx, path, entry, walkErr)
+		}); err != nil {
 			logger.Errorf(fmt.Sprintf("scan: %v", err.Error()))
 			return err
 		}
@@ -151,16 +165,29 @@ func walk(path string, info os.FileInfo, err error) error {
 	if info.IsDir() {
 		return nil
 	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return nil
+	}
 	return recordMediaFile(path, info)
 }
 
 func walkDir(path string, entry fs.DirEntry, err error) error {
+	return walkDirContext(context.Background(), path, entry, err)
+}
+
+func walkDirContext(ctx context.Context, path string, entry fs.DirEntry, err error) error {
 	updateWalkProgress(path)
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return ctxErr
+	}
 	if err != nil {
 		return err
 	}
 	if entry == nil {
 		return fmt.Errorf("missing directory entry for %s", path)
+	}
+	if entry.Type()&fs.ModeSymlink != 0 {
+		return nil
 	}
 	if entry.IsDir() {
 		return nil
@@ -189,6 +216,11 @@ func recordMediaFile(path string, info os.FileInfo) error {
 	if knownFilesByAbsPath == nil {
 		knownFilesByAbsPath = make(map[string]index.FileMetadata)
 	}
+	normalized, err := index.NormalizePath(path)
+	if err != nil {
+		return err
+	}
+	path = normalized
 	mediaType, isMedia := mediaTypeForPath(path)
 	if !isMedia {
 		return nil

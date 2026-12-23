@@ -8,11 +8,11 @@
 
 ## Product and correctness
 
-- [ ] Make `--similarity-score` control scan and explore behavior, or remove the flag until it is supported.
-- [ ] Clarify duplicate confidence: distinguish exact content hashes from sampled fingerprints and decide whether perceptual image, video, or audio matching belongs in scope.
-- [ ] Define scan behavior for symlinks, unreadable paths, cancellation, and process interruption; recover stale `running` scans.
-- [ ] Add scan-history retention and a command to prune old snapshots.
-- [ ] Review path identity and file-ID collision handling, including path moves and aliases.
+- [x] Make `--similarity-score` an inclusive explore filter; scans retain all scored candidates.
+- [x] Clarify duplicate confidence: distinguish sampled fingerprints from full-content hashes; keep perceptual image, video, and audio matching out of current scope.
+- [x] Define scan behavior for symlinks, unreadable paths, cancellation, and process interruption; recover stale `running` scans.
+- [x] Add scan-history retention and a command to prune old snapshots.
+- [x] Review path identity and file-ID collision handling, including path moves and aliases.
 
 ## Scale and maintainability
 

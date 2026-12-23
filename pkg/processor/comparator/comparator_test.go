@@ -1,6 +1,8 @@
 package comparator
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"testing"
 
@@ -111,11 +113,11 @@ func TestCompareMatchesBruteForceNonzeroFindings(t *testing.T) {
 			t.Errorf("finding for pair %v = %+v, want %+v", pair, got, want)
 		}
 	}
-	if _, exists := actualByPair[[2]string{"image-07", "image-08"}]; exists {
-		t.Fatal("files exactly 10 bytes apart should not match by size")
+	if finding, exists := actualByPair[[2]string{"image-07", "image-08"}]; !exists || finding.SizeMatchScore != index.MatchHigh {
+		t.Fatalf("files exactly 10 bytes apart should receive the high size score: %+v, exists=%t", finding, exists)
 	}
-	if _, exists := actualByPair[[2]string{"audio-01", "audio-03"}]; exists {
-		t.Fatal("files exactly 0.5 seconds apart should not match by duration")
+	if finding, exists := actualByPair[[2]string{"audio-01", "audio-03"}]; !exists || finding.DurationMatchScore != index.MatchHigh {
+		t.Fatalf("files exactly 0.5 seconds apart should receive the high duration score: %+v, exists=%t", finding, exists)
 	}
 }
 
@@ -150,6 +152,56 @@ func TestCompareSkipsMixedTypesAndDoesNotScoreImageDuration(t *testing.T) {
 	}
 	if findings[0].DurationMatchScore != index.MatchNone {
 		t.Fatalf("image duration score = %d, want MatchNone", findings[0].DurationMatchScore)
+	}
+}
+
+func TestCompareDoesNotTreatMissingFingerprintsAsEqual(t *testing.T) {
+	idx, err := index.New(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	run, err := idx.StartScan(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, file := range []index.ScanFile{
+		{ScanID: run.ID, FileID: "image-a", Path: "/library/a.jpg", Name: "a.jpg", Size: 100, MediaType: "image"},
+		{ScanID: run.ID, FileID: "image-b", Path: "/library/b.jpg", Name: "b.jpg", Size: 100, MediaType: "image"},
+	} {
+		if err := idx.SaveScanFile(file); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := Compare(idx, run.ID, nil); err != nil {
+		t.Fatal(err)
+	}
+	findings, err := idx.ListScanFindings(run.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(findings) != 1 {
+		t.Fatalf("got %d findings for equal-sized files, want one size-only finding", len(findings))
+	}
+	if findings[0].HashMatchScore != index.MatchNone || findings[0].Score != index.MatchExact {
+		t.Fatalf("missing fingerprints should not match; got %+v", findings[0])
+	}
+}
+
+func TestCompareDoesNotMatchMissingNamesOrDurations(t *testing.T) {
+	left := index.ScanFile{FileID: "left", MediaType: "audio", Size: 100}
+	right := index.ScanFile{FileID: "right", MediaType: "audio", Size: 500}
+	finding := compareFiles(1, left, right)
+	if finding.NameMatchScore != index.MatchNone || finding.DurationMatchScore != index.MatchNone || finding.HashMatchScore != index.MatchNone || finding.Score != 0 {
+		t.Fatalf("missing attributes should not score as matches: %+v", finding)
+	}
+}
+
+func TestCandidatePairsContextReturnsCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, err := candidatePairsContext(ctx, []index.ScanFile{{FileID: "one"}})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("candidatePairsContext() error = %v, want context.Canceled", err)
 	}
 }
 
