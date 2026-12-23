@@ -20,3 +20,11 @@ var flagSimilarityScore = &cli.IntFlag{
 	Aliases: []string{"s"},
 	Value:   0,
 }
+
+// flagMinimumSize limits explore results to matches where both files meet the
+// requested minimum size. Values accept bytes and decimal or binary units.
+var flagMinimumSize = &cli.StringFlag{
+	Name:  "min-size",
+	Usage: "only show matches where both files meet this minimum size (e.g. 1GB, 500MiB)",
+	Value: "0B",
+}

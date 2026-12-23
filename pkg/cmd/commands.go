@@ -1,12 +1,17 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"os"
+	"strconv"
+	"strings"
+	"time"
 
 	"github.com/jedib0t/go-pretty/v6/table"
 	"github.com/praserx/messmaid/pkg/index"
 	"github.com/urfave/cli/v2"
+	"gorm.io/gorm"
 )
 
 // commandVersion defines a CLI command that prints the program version.
@@ -53,17 +58,11 @@ var commandScan = cli.Command{
 			paths = append(paths, c.Args().Get(i))
 		}
 
-		if err := Scan(idx, paths); err != nil {
+		scanID, err := Scan(idx, paths)
+		if err != nil {
 			return err
 		}
-
-		if err := Index(idx); err != nil {
-			return err
-		}
-
-		if err := Analyze(idx); err != nil {
-			return err
-		}
+		fmt.Printf("Completed scan %d\n", scanID)
 
 		return nil
 	},
@@ -88,11 +87,16 @@ var commandExplore = cli.Command{
 	Flags: []cli.Flag{
 		flagIndexFile,
 		flagSimilarityScore,
+		flagMinimumSize,
 	},
 	Action: func(c *cli.Context) error {
 		var err error
 		var idx *index.Index
 		var bytesTotal int64
+		minSize, err := parseMinimumSize(c.String("min-size"))
+		if err != nil {
+			return fmt.Errorf("invalid --min-size: %w", err)
+		}
 
 		idx, err = index.New(c.String("index"))
 		if err != nil {
@@ -103,20 +107,57 @@ var commandExplore = cli.Command{
 		t.SetOutputMirror(os.Stdout)
 		t.AppendHeader(table.Row{"Rate", "ID", "Size", "Path"})
 
-		sims, _ := idx.ListAllSimilarities()
-		for _, sim := range sims {
-			if sim.Score > 5 {
-				rx, _ := idx.GetFileByID(sim.IDx)
-				ry, _ := idx.GetFileByID(sim.IDy)
-
-				t.AppendRows([]table.Row{
-					{sim.Score, sim.IDx, fmt.Sprintf("%.2f MB", float64(rx.Size)*0.000001), rx.Path},
-					{sim.Score, sim.IDy, fmt.Sprintf("%.2f MB", float64(ry.Size)*0.000001), ry.Path},
-				})
-				t.AppendSeparator()
-
+		latest, err := idx.GetLatestCompletedScan()
+		if err == nil {
+			findings, err := idx.ListScanFindings(latest.ID)
+			if err != nil {
+				return err
+			}
+			for _, finding := range findings {
+				if finding.Score <= 5 {
+					continue
+				}
+				x, err := idx.GetScanFileByID(latest.ID, finding.IDx)
+				if err != nil {
+					return err
+				}
+				y, err := idx.GetScanFileByID(latest.ID, finding.IDy)
+				if err != nil {
+					return err
+				}
+				if !matchMeetsMinimumSize(x.Size, y.Size, minSize) {
+					continue
+				}
+				appendSimilarityRows(t, finding.Score, x.FileID, x.Size, x.Path, y.FileID, y.Size, y.Path)
+				bytesTotal += x.Size
+			}
+		} else if errors.Is(err, gorm.ErrRecordNotFound) {
+			// Preserve access to similarity results from databases created before
+			// scan snapshots were introduced.
+			sims, err := idx.ListAllSimilarities()
+			if err != nil {
+				return err
+			}
+			for _, sim := range sims {
+				if sim.Score <= 5 {
+					continue
+				}
+				rx, err := idx.GetFileByID(sim.IDx)
+				if err != nil {
+					return err
+				}
+				ry, err := idx.GetFileByID(sim.IDy)
+				if err != nil {
+					return err
+				}
+				if !matchMeetsMinimumSize(rx.Size, ry.Size, minSize) {
+					continue
+				}
+				appendSimilarityRows(t, sim.Score, sim.IDx, rx.Size, rx.Path, sim.IDy, ry.Size, ry.Path)
 				bytesTotal += rx.Size
 			}
+		} else {
+			return err
 		}
 
 		t.AppendFooter(table.Row{"", "", "Total bytes", fmt.Sprintf("%.2f GB", float64(bytesTotal)*0.000000001)})
@@ -124,6 +165,130 @@ var commandExplore = cli.Command{
 
 		return nil
 	},
+}
+
+func appendSimilarityRows(t table.Writer, score int, idX string, sizeX int64, pathX string, idY string, sizeY int64, pathY string) {
+	t.AppendRows([]table.Row{
+		{score, idX, fmt.Sprintf("%.2f MB", float64(sizeX)*0.000001), pathX},
+		{score, idY, fmt.Sprintf("%.2f MB", float64(sizeY)*0.000001), pathY},
+	})
+	t.AppendSeparator()
+}
+
+var commandScans = cli.Command{
+	Name:  "scans",
+	Usage: "list saved scan snapshots",
+	Flags: []cli.Flag{flagIndexFile},
+	Action: func(c *cli.Context) error {
+		idx, err := index.New(c.String("index"))
+		if err != nil {
+			return fmt.Errorf("cannot open index file: %w", err)
+		}
+		runs, err := idx.ListScans()
+		if err != nil {
+			return err
+		}
+		t := table.NewWriter()
+		t.SetOutputMirror(os.Stdout)
+		t.AppendHeader(table.Row{"ID", "Status", "Files", "Roots", "Started", "Finished", "Error"})
+		for _, run := range runs {
+			roots, err := idx.GetScanRoots(run.ID)
+			if err != nil {
+				return err
+			}
+			rootPaths := make([]string, 0, len(roots))
+			for _, root := range roots {
+				rootPaths = append(rootPaths, root.Path)
+			}
+			fileCount, err := idx.GetScanFilesCount(run.ID)
+			if err != nil {
+				return err
+			}
+			finished := ""
+			if run.CompletedAt != nil {
+				finished = run.CompletedAt.Format("2006-01-02 15:04:05")
+			}
+			t.AppendRow(table.Row{run.ID, run.Status, fileCount, strings.Join(rootPaths, ", "), run.StartedAt.Format("2006-01-02 15:04:05"), finished, run.Error})
+		}
+		t.Render()
+		return nil
+	},
+}
+
+var commandDiff = cli.Command{
+	Name:      "diff",
+	Usage:     "compare any two completed scan snapshots",
+	ArgsUsage: "<older-scan-id> <newer-scan-id>",
+	Flags:     []cli.Flag{flagIndexFile},
+	Action: func(c *cli.Context) error {
+		if c.Args().Len() != 2 {
+			return fmt.Errorf("expected two scan IDs")
+		}
+		beforeID, err := strconv.ParseUint(c.Args().Get(0), 10, 64)
+		if err != nil {
+			return fmt.Errorf("invalid first scan ID: %w", err)
+		}
+		afterID, err := strconv.ParseUint(c.Args().Get(1), 10, 64)
+		if err != nil {
+			return fmt.Errorf("invalid second scan ID: %w", err)
+		}
+		idx, err := index.New(c.String("index"))
+		if err != nil {
+			return fmt.Errorf("cannot open index file: %w", err)
+		}
+		diffs, err := idx.DiffScans(uint(beforeID), uint(afterID))
+		if err != nil {
+			return err
+		}
+		fmt.Printf("Changes from scan %d to %d\n", beforeID, afterID)
+		t := table.NewWriter()
+		t.SetOutputMirror(os.Stdout)
+		t.AppendHeader(table.Row{"Change", "Path", "Fields changed"})
+		for _, diff := range diffs {
+			t.AppendRow(table.Row{diff.Kind, diff.Path, formatDiffDetails(diff)})
+		}
+		if len(diffs) == 0 {
+			t.AppendRow(table.Row{"No changes", "", ""})
+		}
+		t.Render()
+		return nil
+	},
+}
+
+func formatDiffDetails(diff index.FileDiff) string {
+	if diff.Before == nil && diff.After != nil {
+		return fmt.Sprintf("size=%d, type=%s", diff.After.Size, diff.After.MediaType)
+	}
+	if diff.Before != nil && diff.After == nil {
+		return fmt.Sprintf("size=%d, type=%s", diff.Before.Size, diff.Before.MediaType)
+	}
+	if diff.Before == nil || diff.After == nil {
+		return strings.Join(diff.Changes, ", ")
+	}
+
+	before, after := diff.Before, diff.After
+	values := make([]string, 0, len(diff.Changes))
+	for _, field := range diff.Changes {
+		switch field {
+		case "name":
+			values = append(values, fmt.Sprintf("name: %s -> %s", before.Name, after.Name))
+		case "size":
+			values = append(values, fmt.Sprintf("size: %d -> %d", before.Size, after.Size))
+		case "extension":
+			values = append(values, fmt.Sprintf("extension: %s -> %s", before.Extension, after.Extension))
+		case "media type":
+			values = append(values, fmt.Sprintf("media type: %s -> %s", before.MediaType, after.MediaType))
+		case "duration":
+			values = append(values, fmt.Sprintf("duration: %.3f -> %.3f", before.Duration, after.Duration))
+		case "fingerprint":
+			values = append(values, fmt.Sprintf("fingerprint: %s -> %s", before.Hash, after.Hash))
+		case "modified time":
+			values = append(values, fmt.Sprintf("modified time: %s -> %s", before.ModifiedAt.Format(time.RFC3339), after.ModifiedAt.Format(time.RFC3339)))
+		default:
+			values = append(values, field)
+		}
+	}
+	return strings.Join(values, "; ")
 }
 
 // commandFlush is a cli.Command that defines the "flush" command.
@@ -153,8 +318,6 @@ var commandFlush = cli.Command{
 			return fmt.Errorf("cannot open or create index file: %w", err)
 		}
 
-		idx.FlushDatabase()
-
-		return nil
+		return idx.FlushDatabase()
 	},
 }

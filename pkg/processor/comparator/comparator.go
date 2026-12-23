@@ -3,6 +3,7 @@ package comparator
 import (
 	"errors"
 	"math"
+	"sort"
 	"sync"
 
 	"github.com/praserx/messmaid/pkg/console/progressbar"
@@ -43,8 +44,8 @@ func GetProccessedCnt() int64 {
 	return status.Total
 }
 
-// Compare compares all files in the index and calculates similarity scores.
-// It updates the index with similarity findings.
+// Compare scores candidate same-type file pairs and stores only non-zero
+// similarity findings for the requested scan.
 //
 // Parameters:
 // - idx: A pointer to the Index instance containing the files to be compared.
@@ -52,41 +53,157 @@ func GetProccessedCnt() int64 {
 //
 // Returns:
 // - error: An error if any occurs during the comparison process.
-func Compare(idx *index.Index, wg *sync.WaitGroup) error {
-	defer wg.Done()
+func Compare(idx *index.Index, scanID uint, wg *sync.WaitGroup) error {
+	if wg != nil {
+		defer wg.Done()
+	}
+	status.Mutex.Lock()
+	status.File = ""
+	status.Total = 0
+	status.Mutex.Unlock()
 
-	files, err := idx.GetAllFiles()
+	files, err := idx.GetScanFiles(scanID)
 	if err != nil {
 		return err
 	}
 
-	for _, fx := range files {
+	for _, pair := range candidatePairs(files) {
+		fx, fy := files[pair.first], files[pair.second]
 		status.Mutex.Lock()
 		status.File = fx.Path
 		status.Total++
 		status.Mutex.Unlock()
-		for _, fy := range files {
-			if !idx.DoesSimilarityFindingExists(fx.ID, fy.ID) && fx.ID != fy.ID {
-				nameMatchScore := computeNameMatch(fx.Name, fy.Name)
-				sizeMatchScore := computeSizeMatch(fx.Size, fy.Size)
-				durationMatchScore := computeDurationMatch(fx.Duration, fy.Duration)
-				hashMatchScore := computeHashMatch(fx.Hash, fy.Hash)
-				total := nameMatchScore + sizeMatchScore + durationMatchScore + hashMatchScore
-				si := index.SimilarityFinding{
-					IDx:                fx.ID,
-					IDy:                fy.ID,
-					NameMatchScore:     nameMatchScore,
-					SizeMatchScore:     sizeMatchScore,
-					DurationMatchScore: durationMatchScore,
-					HashMatchScore:     hashMatchScore,
-					Score:              total,
-				}
-				idx.AddSimilarityFinding(si)
-			}
+		finding := compareFiles(scanID, fx, fy)
+		if finding.Score == 0 {
+			continue
+		}
+		if err := idx.AddScanFinding(finding); err != nil {
+			return err
 		}
 	}
 
 	return nil
+}
+
+func compareFiles(scanID uint, fx, fy index.ScanFile) index.ScanFinding {
+	nameMatchScore := computeNameMatch(fx.Name, fy.Name)
+	sizeMatchScore := computeSizeMatch(fx.Size, fy.Size)
+	durationMatchScore := index.MatchNone
+	if fx.MediaType == "audio" || fx.MediaType == "video" {
+		durationMatchScore = computeDurationMatch(fx.Duration, fy.Duration)
+	}
+	hashMatchScore := computeHashMatch(fx.Hash, fy.Hash)
+	return index.ScanFinding{
+		ScanID:             scanID,
+		IDx:                fx.FileID,
+		IDy:                fy.FileID,
+		NameMatchScore:     nameMatchScore,
+		SizeMatchScore:     sizeMatchScore,
+		DurationMatchScore: durationMatchScore,
+		HashMatchScore:     hashMatchScore,
+		Score:              nameMatchScore + sizeMatchScore + durationMatchScore + hashMatchScore,
+	}
+}
+
+type filePair struct {
+	first  int
+	second int
+}
+
+type matchGroupKey struct {
+	mediaType string
+	value     string
+}
+
+// candidatePairs returns each same-media-type pair that can receive a
+// non-zero score. This avoids checking and persisting the overwhelmingly
+// common zero-score pairs for large libraries.
+func candidatePairs(files []index.ScanFile) []filePair {
+	pairs := make(map[filePair]struct{})
+	add := func(first, second int) {
+		if first > second {
+			first, second = second, first
+		}
+		pairs[filePair{first: first, second: second}] = struct{}{}
+	}
+
+	byName := make(map[matchGroupKey][]int)
+	byHash := make(map[matchGroupKey][]int)
+	byMediaType := make(map[string][]int)
+	for i, file := range files {
+		byMediaType[file.MediaType] = append(byMediaType[file.MediaType], i)
+		byName[matchGroupKey{mediaType: file.MediaType, value: file.Name}] = append(byName[matchGroupKey{mediaType: file.MediaType, value: file.Name}], i)
+		byHash[matchGroupKey{mediaType: file.MediaType, value: file.Hash}] = append(byHash[matchGroupKey{mediaType: file.MediaType, value: file.Hash}], i)
+	}
+	for _, groups := range []map[matchGroupKey][]int{byName, byHash} {
+		for _, indices := range groups {
+			addGroupPairs(indices, add)
+		}
+	}
+
+	for mediaType, indices := range byMediaType {
+		sortedBySize := append([]int(nil), indices...)
+		sort.Slice(sortedBySize, func(i, j int) bool {
+			return files[sortedBySize[i]].Size < files[sortedBySize[j]].Size
+		})
+		for i, first := range sortedBySize {
+			for _, second := range sortedBySize[i+1:] {
+				diff := math.Abs(float64(files[first].Size) - float64(files[second].Size))
+				if diff >= 100 {
+					break
+				}
+				if diff != 10 {
+					add(first, second)
+				}
+			}
+		}
+
+		if mediaType != "audio" && mediaType != "video" {
+			continue
+		}
+		sortedByDuration := make([]int, 0, len(indices))
+		for _, index := range indices {
+			duration := files[index].Duration
+			if !math.IsNaN(duration) && !math.IsInf(duration, 0) {
+				sortedByDuration = append(sortedByDuration, index)
+			}
+		}
+		sort.Slice(sortedByDuration, func(i, j int) bool {
+			return files[sortedByDuration[i]].Duration < files[sortedByDuration[j]].Duration
+		})
+		for i, first := range sortedByDuration {
+			for _, second := range sortedByDuration[i+1:] {
+				diff := files[second].Duration - files[first].Duration
+				if diff >= 3 {
+					break
+				}
+				if diff == 0.5 {
+					continue
+				}
+				add(first, second)
+			}
+		}
+	}
+
+	ordered := make([]filePair, 0, len(pairs))
+	for pair := range pairs {
+		ordered = append(ordered, pair)
+	}
+	sort.Slice(ordered, func(i, j int) bool {
+		if ordered[i].first == ordered[j].first {
+			return ordered[i].second < ordered[j].second
+		}
+		return ordered[i].first < ordered[j].first
+	})
+	return ordered
+}
+
+func addGroupPairs(indices []int, add func(int, int)) {
+	for i, first := range indices {
+		for _, second := range indices[i+1:] {
+			add(first, second)
+		}
+	}
 }
 
 // computeNameMatch compares the names of two media files and returns an integer

@@ -3,91 +3,162 @@ package scanner
 import (
 	"errors"
 	"os"
+	"path/filepath"
 	"sync"
 	"testing"
 
 	"github.com/praserx/messmaid/pkg/console/progressbar"
 	"github.com/praserx/messmaid/pkg/index"
-	"github.com/stretchr/testify/assert"
-	"gorm.io/driver/sqlite"
-	"gorm.io/gorm"
 )
 
-func mockIndex(t *testing.T) *index.Index {
-	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
-	assert.NoError(t, err)
-
-	// Migrate the schema
-	err = db.AutoMigrate(&index.FileMetadata{}, &index.SimilarityFinding{})
-	assert.NoError(t, err)
-
-	return &index.Index{DB: db}
-}
-
-func TestWalk(t *testing.T) {
-	idx = mockIndex(t)
-	status = progressbar.ProgressStatus{
-		Mutex: sync.RWMutex{},
-		File:  "",
-		Total: 0,
-	}
-
+func TestMediaTypeForPath(t *testing.T) {
 	tests := []struct {
-		name    string
-		path    string
-		info    os.FileInfo
-		err     error
-		wantErr bool
+		path      string
+		wantType  string
+		wantMedia bool
 	}{
-		{
-			name:    "No error, file does not exist, valid media file",
-			path:    "test.mp4",
-			info:    nil,
-			err:     nil,
-			wantErr: false,
-		},
-		{
-			name:    "No error, file already exists",
-			path:    "existing.mp4",
-			info:    nil,
-			err:     nil,
-			wantErr: false,
-		},
-		{
-			name:    "Error passed to walk",
-			path:    "error.mp4",
-			info:    nil,
-			err:     errors.New("walk error"),
-			wantErr: true,
-		},
-		{
-			name:    "No error, file does not exist, invalid media file",
-			path:    "test.txt",
-			info:    nil,
-			err:     nil,
-			wantErr: false,
-		},
-		{
-			name:    "No error, file does not exist, add file error",
-			path:    "error",
-			info:    nil,
-			err:     nil,
-			wantErr: false,
-		},
+		{path: "clip.MP4", wantType: "video", wantMedia: true},
+		{path: "song.flac", wantType: "audio", wantMedia: true},
+		{path: "photo.jpeg", wantType: "image", wantMedia: true},
+		{path: "notes.txt", wantMedia: false},
 	}
-
-	// Prepopulate the index with an existing file
-	idx.AddFile(index.FileMetadata{
-		ID:   index.GetFileID("path/to/existing.mp4"),
-		Path: "path/to/existing.mp4",
-	})
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			err := walk(tt.path, tt.info, tt.err)
-			if (err != nil) != tt.wantErr {
-				t.Errorf("walk() error = %v, wantErr %v", err, tt.wantErr)
+	for _, test := range tests {
+		t.Run(test.path, func(t *testing.T) {
+			gotType, gotMedia := mediaTypeForPath(test.path)
+			if gotType != test.wantType || gotMedia != test.wantMedia {
+				t.Fatalf("mediaTypeForPath(%q) = (%q, %t), want (%q, %t)", test.path, gotType, gotMedia, test.wantType, test.wantMedia)
 			}
 		})
+	}
+}
+
+func TestWalkStoresSnapshotObservation(t *testing.T) {
+	databaseIndex, err := index.New(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := t.TempDir()
+	mediaPath := filepath.Join(root, "photo.JPG")
+	if err := os.WriteFile(mediaPath, []byte("image fixture"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	run, err := databaseIndex.StartScan([]string{root})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	previousIndex, previousScanID := idx, activeScanID
+	idx, activeScanID = databaseIndex, run.ID
+	previousPath, previousCount := GetCurrentPath(), GetProccessedCnt()
+	status = progressbar.ProgressStatus{Mutex: sync.RWMutex{}}
+	t.Cleanup(func() {
+		idx, activeScanID = previousIndex, previousScanID
+		status = progressbar.ProgressStatus{Mutex: sync.RWMutex{}, File: previousPath, Total: previousCount}
+	})
+
+	info, err := os.Stat(mediaPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := walk(mediaPath, info, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	files, err := databaseIndex.GetScanFiles(run.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(files) != 1 {
+		t.Fatalf("got %d observations, want 1", len(files))
+	}
+	if files[0].Path != mediaPath || files[0].MediaType != "image" || files[0].Size != int64(len("image fixture")) {
+		t.Fatalf("unexpected observation: %+v", files[0])
+	}
+}
+
+func TestScanWalksRootAndCapturesSupportedMedia(t *testing.T) {
+	databaseIndex, err := index.New(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := t.TempDir()
+	mediaPath := filepath.Join(root, "photo.png")
+	textPath := filepath.Join(root, "readme.txt")
+	if err := os.WriteFile(mediaPath, []byte("image fixture"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(textPath, []byte("not a media observation"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	run, err := databaseIndex.StartScan([]string{root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wg sync.WaitGroup
+	wg.Add(1)
+	if err := Scan(databaseIndex, &wg, run.ID, []string{root}); err != nil {
+		t.Fatal(err)
+	}
+	wg.Wait()
+
+	files, err := databaseIndex.GetScanFiles(run.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(files) != 1 || files[0].Path != mediaPath {
+		t.Fatalf("scan observations = %+v, want only %q", files, mediaPath)
+	}
+}
+
+func TestScanReusesLegacyRelativePathRecord(t *testing.T) {
+	databaseIndex, err := index.New(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := t.TempDir()
+	mediaPath := filepath.Join(root, "legacy.png")
+	if err := os.WriteFile(mediaPath, []byte("image fixture"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	workingDirectory, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacyPath, err := filepath.Rel(workingDirectory, mediaPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacyID := index.GetFileID(legacyPath)
+	if err := databaseIndex.AddFile(index.FileMetadata{ID: legacyID, Path: legacyPath, Hash: "legacy-fingerprint"}); err != nil {
+		t.Fatal(err)
+	}
+	run, err := databaseIndex.StartScan([]string{root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := Scan(databaseIndex, nil, run.ID, []string{root}); err != nil {
+		t.Fatal(err)
+	}
+
+	files, err := databaseIndex.GetScanFiles(run.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(files) != 1 || files[0].FileID != legacyID {
+		t.Fatalf("scan observation = %+v, want legacy ID %q", files, legacyID)
+	}
+	indexedFiles, err := databaseIndex.GetAllFiles()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(indexedFiles) != 1 || indexedFiles[0].Path != mediaPath {
+		t.Fatalf("indexed files = %+v, want one absolute-path record", indexedFiles)
+	}
+}
+
+func TestWalkReturnsTraversalError(t *testing.T) {
+	wantErr := errors.New("walk error")
+	if err := walk("ignored.mp4", nil, wantErr); !errors.Is(err, wantErr) {
+		t.Fatalf("walk() error = %v, want %v", err, wantErr)
 	}
 }

@@ -3,9 +3,10 @@ package scanner
 import (
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
-	"slices"
+	"strings"
 	"sync"
 
 	"github.com/praserx/messmaid/pkg/console/progressbar"
@@ -14,12 +15,32 @@ import (
 )
 
 var idx *index.Index
+var activeScanID uint
+var knownFilesByAbsPath map[string]index.FileMetadata
 
 // Global progress status
 var status progressbar.ProgressStatus
 
-// Allowed media file
-var mediaExt = []string{".mkv", ".flv", ".avi", ".mov", ".wmv", ".mp4", ".mpg", ".mpeg"}
+var mediaExtensions = map[string]string{
+	// Video
+	".mkv": "video", ".flv": "video", ".avi": "video", ".mov": "video",
+	".wmv": "video", ".mp4": "video", ".mpg": "video", ".mpeg": "video",
+	".m4v": "video", ".webm": "video", ".ts": "video", ".mts": "video",
+	".m2ts": "video", ".3gp": "video", ".3g2": "video", ".vob": "video",
+	// Audio
+	".mp3": "audio", ".flac": "audio", ".wav": "audio", ".aac": "audio",
+	".m4a": "audio", ".ogg": "audio", ".opus": "audio", ".wma": "audio",
+	".aiff": "audio", ".aif": "audio", ".alac": "audio", ".ape": "audio",
+	".amr": "audio", ".mid": "audio", ".midi": "audio", ".m4b": "audio",
+	".wv": "audio", ".tta": "audio", ".dsf": "audio", ".dff": "audio",
+	// Images
+	".jpg": "image", ".jpeg": "image", ".png": "image", ".gif": "image",
+	".webp": "image", ".bmp": "image", ".tif": "image", ".tiff": "image",
+	".heic": "image", ".heif": "image", ".avif": "image", ".svg": "image",
+	".jxl": "image", ".raw": "image", ".dng": "image", ".cr2": "image",
+	".cr3": "image", ".nef": "image", ".arw": "image", ".orf": "image",
+	".rw2": "image", ".raf": "image", ".pef": "image",
+}
 
 // Error messages definiton
 var (
@@ -65,13 +86,41 @@ func GetProccessedCnt() int64 {
 //
 // returns without further processing. If the file has a recognized media extension, it is added
 // to the index. Any errors encountered while adding the file to the index are logged and returned.
-func Scan(indx *index.Index, wg *sync.WaitGroup, paths []string) error {
-	defer wg.Done()
+func Scan(indx *index.Index, wg *sync.WaitGroup, scanID uint, paths []string) error {
+	if wg != nil {
+		defer wg.Done()
+	}
 
 	idx = indx
+	activeScanID = scanID
+	knownFilesByAbsPath = make(map[string]index.FileMetadata)
+	status.Mutex.Lock()
+	status.File = ""
+	status.Total = 0
+	status.Mutex.Unlock()
+
+	knownFiles, err := idx.GetAllFiles()
+	if err != nil {
+		return err
+	}
+	for _, file := range knownFiles {
+		absolute, err := filepath.Abs(file.Path)
+		if err != nil {
+			return fmt.Errorf("cannot resolve indexed path %q: %w", file.Path, err)
+		}
+		path := filepath.Clean(absolute)
+		_, exists := knownFilesByAbsPath[path]
+		if !exists || filepath.Clean(file.Path) == path {
+			knownFilesByAbsPath[path] = file
+		}
+	}
 
 	for _, path := range paths {
-		if err := filepath.Walk(path, walk); err != nil {
+		absolute, err := filepath.Abs(path)
+		if err != nil {
+			return fmt.Errorf("cannot resolve path %q: %w", path, err)
+		}
+		if err := filepath.WalkDir(filepath.Clean(absolute), walkDir); err != nil {
 			logger.Errorf(fmt.Sprintf("scan: %v", err.Error()))
 			return err
 		}
@@ -92,33 +141,109 @@ func Scan(indx *index.Index, wg *sync.WaitGroup, paths []string) error {
 // Returns:
 // - error: An error if any occurs during the processing of the file.
 func walk(path string, info os.FileInfo, err error) error {
+	updateWalkProgress(path)
+	if err != nil {
+		return err
+	}
+	if info == nil {
+		return fmt.Errorf("missing file information for %s", path)
+	}
+	if info.IsDir() {
+		return nil
+	}
+	return recordMediaFile(path, info)
+}
+
+func walkDir(path string, entry fs.DirEntry, err error) error {
+	updateWalkProgress(path)
+	if err != nil {
+		return err
+	}
+	if entry == nil {
+		return fmt.Errorf("missing directory entry for %s", path)
+	}
+	if entry.IsDir() {
+		return nil
+	}
+	if _, isMedia := mediaTypeForPath(path); !isMedia {
+		return nil
+	}
+	info, err := entry.Info()
+	if err != nil {
+		return fmt.Errorf("cannot stat media file %s: %w", path, err)
+	}
+	return recordMediaFile(path, info)
+}
+
+func updateWalkProgress(path string) {
 	status.Mutex.Lock()
 	status.File = path
 	status.Total++
 	status.Mutex.Unlock()
+}
 
-	if err != nil {
-		return err
-	}
+func recordMediaFile(path string, info os.FileInfo) error {
 	if idx == nil {
 		return errors.New("index is nil")
 	}
-	if idx.DoesFileExistByPath(path) {
+	if knownFilesByAbsPath == nil {
+		knownFilesByAbsPath = make(map[string]index.FileMetadata)
+	}
+	mediaType, isMedia := mediaTypeForPath(path)
+	if !isMedia {
 		return nil
 	}
 
-	ext := filepath.Ext(path)
-	if ext != "" && slices.Contains(mediaExt, ext) {
-		record := index.FileMetadata{
-			ID:   index.GetFileID(path),
-			Path: path,
+	record := index.FileMetadata{
+		ID:         index.GetFileID(path),
+		Path:       path,
+		Name:       info.Name(),
+		Size:       info.Size(),
+		Extension:  filepath.Ext(path),
+		MediaType:  mediaType,
+		ModifiedAt: info.ModTime(),
+	}
+	existing, exists := knownFilesByAbsPath[path]
+	if !exists && idx.DoesFileExistByPath(path) {
+		var getErr error
+		existing, getErr = idx.GetFileByPath(path)
+		if getErr != nil {
+			return getErr
 		}
+		exists = true
+	}
+	if exists {
+		record.ID = existing.ID
+		record.Hash = existing.Hash
+		record.Duration = existing.Duration
+		record.CreatedAt = existing.CreatedAt
+	}
 
-		if err := idx.AddFile(record); err != nil {
-			logger.Errorf(fmt.Sprintf("walk: add: %v, path: %s, id: %s", err.Error(), path, index.GetFileID(path)))
-			return fmt.Errorf("walk: add: %v, path: %s, id: %s", err.Error(), path, index.GetFileID(path))
-		}
+	if err := idx.SaveFile(record); err != nil {
+		logger.Errorf(fmt.Sprintf("walk: save: %v, path: %s, id: %s", err.Error(), path, record.ID))
+		return fmt.Errorf("walk: save: %w, path: %s, id: %s", err, path, record.ID)
+	}
+	knownFilesByAbsPath[path] = record
+
+	if err := idx.SaveScanFile(index.ScanFile{
+		ScanID:     activeScanID,
+		Path:       record.Path,
+		FileID:     record.ID,
+		Name:       record.Name,
+		Hash:       record.Hash,
+		Size:       record.Size,
+		Extension:  record.Extension,
+		MediaType:  record.MediaType,
+		Duration:   record.Duration,
+		ModifiedAt: record.ModifiedAt,
+	}); err != nil {
+		return err
 	}
 
 	return nil
+}
+
+func mediaTypeForPath(path string) (string, bool) {
+	mediaType, ok := mediaExtensions[strings.ToLower(filepath.Ext(path))]
+	return mediaType, ok
 }

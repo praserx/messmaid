@@ -14,6 +14,14 @@ const StateScanned = 1
 
 const SchemaVersion = 1
 
+type ScanStatus string
+
+const (
+	ScanStatusRunning   ScanStatus = "running"
+	ScanStatusCompleted ScanStatus = "completed"
+	ScanStatusFailed    ScanStatus = "failed"
+)
+
 type Schema struct {
 	// Schema version
 	Version int
@@ -28,18 +36,88 @@ type FileMetadata struct {
 	Path string `gorm:"unique"`
 	// File name
 	Name string `gorm:"index"`
-	// File hash
+	// Sampled content fingerprint retained under the legacy Hash field name.
 	Hash string
 	// File size
 	Size int64 `gorm:"index"`
 	// File extension
 	Extension string
+	// Broad media category inferred from the file extension.
+	MediaType string `gorm:"index"`
+	// Filesystem modification time observed by the scanner.
+	ModifiedAt time.Time `gorm:"index"`
 	// Media file duration
 	Duration float64 `gorm:"index"`
 	// Creation time - automatically managed by GORM
 	CreatedAt time.Time
 	// Update time - automatically managed by GORM
 	UpdatedAt time.Time
+}
+
+// SchemaMigration records an applied SQLite schema migration.
+type SchemaMigration struct {
+	Version   int `gorm:"primaryKey"`
+	AppliedAt time.Time
+}
+
+// ScanRun is one completed or attempted directory scan. Failed runs are kept
+// for diagnosis but cannot be used as a diff baseline.
+type ScanRun struct {
+	ID          uint      `gorm:"primaryKey"`
+	StartedAt   time.Time `gorm:"index"`
+	CompletedAt *time.Time
+	Status      ScanStatus `gorm:"index"`
+	Error       string
+}
+
+// ScanRoot records a root directory included in a scan run.
+type ScanRoot struct {
+	ScanID uint   `gorm:"primaryKey;index"`
+	Path   string `gorm:"primaryKey"`
+}
+
+// ScanFile is a per-run observation of a file at a path. Completed snapshots
+// are retained for later comparisons.
+type ScanFile struct {
+	ScanID     uint   `gorm:"primaryKey;index"`
+	Path       string `gorm:"primaryKey;index"`
+	FileID     string `gorm:"index"`
+	Name       string
+	Hash       string // Sampled content fingerprint; see FileMetadata.Hash.
+	Size       int64
+	Extension  string
+	MediaType  string `gorm:"index"`
+	Duration   float64
+	ModifiedAt time.Time
+}
+
+// ScanFinding stores similarity results for one scan snapshot.
+type ScanFinding struct {
+	ScanID             uint   `gorm:"primaryKey;index"`
+	IDx                string `gorm:"primaryKey"`
+	IDy                string `gorm:"primaryKey"`
+	NameMatchScore     int
+	SizeMatchScore     int
+	DurationMatchScore int
+	HashMatchScore     int
+	Score              int
+}
+
+type FileDiffKind string
+
+const (
+	FileDiffAdded   FileDiffKind = "added"
+	FileDiffRemoved FileDiffKind = "removed"
+	FileDiffChanged FileDiffKind = "changed"
+)
+
+// FileDiff describes the difference between two observations at the same path.
+type FileDiff struct {
+	Kind    FileDiffKind
+	Path    string
+	Before  *ScanFile
+	After   *ScanFile
+	Changes []string
 }
 
 type SimilarityFinding struct {

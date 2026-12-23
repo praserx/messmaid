@@ -3,9 +3,13 @@ package index
 import (
 	"errors"
 	"fmt"
+	"path/filepath"
+	"sort"
+	"time"
 
 	"gorm.io/driver/sqlite"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 	"gorm.io/gorm/logger"
 )
 
@@ -22,11 +26,370 @@ func New(indexPath string) (*Index, error) {
 		return nil, err
 	}
 
-	db.AutoMigrate(&Schema{}, &FileMetadata{}, &SimilarityFinding{})
+	if err := db.AutoMigrate(&SchemaMigration{}); err != nil {
+		return nil, fmt.Errorf("failed to initialize migration table: %w", err)
+	}
+	if err := applyMigrations(db); err != nil {
+		return nil, fmt.Errorf("failed to migrate index: %w", err)
+	}
 
 	return &Index{
 		DB: db,
 	}, nil
+}
+
+type migration struct {
+	version int
+	apply   func(*gorm.DB) error
+}
+
+var migrations = []migration{{
+	version: SchemaVersion,
+	apply: func(db *gorm.DB) error {
+		return db.AutoMigrate(
+			&Schema{},
+			&FileMetadata{},
+			&SimilarityFinding{},
+			&ScanRun{},
+			&ScanRoot{},
+			&ScanFile{},
+			&ScanFinding{},
+		)
+	},
+}}
+
+func applyMigrations(db *gorm.DB) error {
+	var current SchemaMigration
+	result := db.Order("version DESC").First(&current)
+	if result.Error != nil && !errors.Is(result.Error, gorm.ErrRecordNotFound) {
+		return result.Error
+	}
+	if len(migrations) > 0 && current.Version > migrations[len(migrations)-1].version {
+		return fmt.Errorf("index schema version %d is newer than supported version %d", current.Version, migrations[len(migrations)-1].version)
+	}
+
+	for _, next := range migrations {
+		if next.version <= current.Version {
+			continue
+		}
+		if err := db.Transaction(func(tx *gorm.DB) error {
+			if err := next.apply(tx); err != nil {
+				return err
+			}
+			return tx.Create(&SchemaMigration{Version: next.version, AppliedAt: time.Now()}).Error
+		}); err != nil {
+			return fmt.Errorf("migration %d: %w", next.version, err)
+		}
+		current.Version = next.version
+	}
+	return nil
+}
+
+// StartScan creates a running scan and stores its normalized roots.
+func (i *Index) StartScan(roots []string) (ScanRun, error) {
+	run := ScanRun{StartedAt: time.Now(), Status: ScanStatusRunning}
+	err := i.DB.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Create(&run).Error; err != nil {
+			return err
+		}
+		seenRoots := make(map[string]struct{}, len(roots))
+		for _, root := range roots {
+			absolute, err := filepath.Abs(root)
+			if err != nil {
+				return fmt.Errorf("cannot resolve scan root %q: %w", root, err)
+			}
+			normalized := filepath.Clean(absolute)
+			if _, exists := seenRoots[normalized]; exists {
+				continue
+			}
+			seenRoots[normalized] = struct{}{}
+			if err := tx.Create(&ScanRoot{ScanID: run.ID, Path: normalized}).Error; err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return ScanRun{}, fmt.Errorf("failed to start scan: %w", err)
+	}
+	return run, nil
+}
+
+// CompleteScan marks a scan as eligible for comparisons.
+func (i *Index) CompleteScan(id uint) error {
+	now := time.Now()
+	result := i.DB.Model(&ScanRun{}).
+		Where("id = ? AND status = ?", id, ScanStatusRunning).
+		Updates(map[string]any{"status": ScanStatusCompleted, "completed_at": now})
+	if result.Error != nil {
+		return fmt.Errorf("failed to complete scan %d: %w", id, result.Error)
+	}
+	if result.RowsAffected != 1 {
+		return fmt.Errorf("scan %d is not running", id)
+	}
+	return nil
+}
+
+// FailScan records the reason a scan did not complete.
+func (i *Index) FailScan(id uint, cause error) error {
+	message := "scan failed"
+	if cause != nil {
+		message = cause.Error()
+	}
+	now := time.Now()
+	result := i.DB.Model(&ScanRun{}).
+		Where("id = ? AND status = ?", id, ScanStatusRunning).
+		Updates(map[string]any{"status": ScanStatusFailed, "completed_at": now, "error": message})
+	if result.Error != nil {
+		return fmt.Errorf("failed to mark scan %d as failed: %w", id, result.Error)
+	}
+	if result.RowsAffected != 1 {
+		return fmt.Errorf("scan %d is not running", id)
+	}
+	return nil
+}
+
+func (i *Index) GetScan(id uint) (ScanRun, error) {
+	var run ScanRun
+	if err := i.DB.First(&run, "id = ?", id).Error; err != nil {
+		return ScanRun{}, fmt.Errorf("failed to get scan %d: %w", id, err)
+	}
+	return run, nil
+}
+
+func (i *Index) ListScans() ([]ScanRun, error) {
+	var runs []ScanRun
+	if err := i.DB.Order("id DESC").Find(&runs).Error; err != nil {
+		return nil, fmt.Errorf("failed to list scans: %w", err)
+	}
+	return runs, nil
+}
+
+func (i *Index) GetScanRoots(scanID uint) ([]ScanRoot, error) {
+	var roots []ScanRoot
+	if err := i.DB.Where("scan_id = ?", scanID).Order("path").Find(&roots).Error; err != nil {
+		return nil, fmt.Errorf("failed to get roots for scan %d: %w", scanID, err)
+	}
+	return roots, nil
+}
+
+func (i *Index) GetLatestCompletedScan() (ScanRun, error) {
+	var run ScanRun
+	if err := i.DB.Where("status = ?", ScanStatusCompleted).Order("id DESC").First(&run).Error; err != nil {
+		return ScanRun{}, fmt.Errorf("failed to get latest completed scan: %w", err)
+	}
+	return run, nil
+}
+
+func (i *Index) SaveScanFile(file ScanFile) error {
+	result := i.DB.Clauses(clause.OnConflict{
+		Columns: []clause.Column{{Name: "scan_id"}, {Name: "path"}},
+		DoUpdates: clause.AssignmentColumns([]string{
+			"file_id", "name", "hash", "size", "extension", "media_type", "duration", "modified_at",
+		}),
+	}).Create(&file)
+	if result.Error != nil {
+		return fmt.Errorf("failed to save scan file %s in scan %d: %w", file.Path, file.ScanID, result.Error)
+	}
+	return nil
+}
+
+// SaveScanFiles inserts or updates a batch of per-scan file observations.
+func (i *Index) SaveScanFiles(files []ScanFile) error {
+	if len(files) == 0 {
+		return nil
+	}
+	if err := i.DB.Transaction(func(tx *gorm.DB) error {
+		return tx.Clauses(clause.OnConflict{
+			Columns: []clause.Column{{Name: "scan_id"}, {Name: "path"}},
+			DoUpdates: clause.AssignmentColumns([]string{
+				"file_id", "name", "hash", "size", "extension", "media_type", "duration", "modified_at",
+			}),
+		}).CreateInBatches(&files, 75).Error
+	}); err != nil {
+		return fmt.Errorf("failed to save scan file batch: %w", err)
+	}
+	return nil
+}
+
+func (i *Index) GetScanFiles(scanID uint) ([]ScanFile, error) {
+	var files []ScanFile
+	if err := i.DB.Where("scan_id = ?", scanID).Order("path").Find(&files).Error; err != nil {
+		return nil, fmt.Errorf("failed to get files for scan %d: %w", scanID, err)
+	}
+	return files, nil
+}
+
+func (i *Index) GetScanFilesCount(scanID uint) (int64, error) {
+	var count int64
+	if err := i.DB.Model(&ScanFile{}).Where("scan_id = ?", scanID).Count(&count).Error; err != nil {
+		return 0, fmt.Errorf("failed to count files for scan %d: %w", scanID, err)
+	}
+	return count, nil
+}
+
+func (i *Index) GetScanFileByID(scanID uint, fileID string) (ScanFile, error) {
+	var file ScanFile
+	if err := i.DB.Where("scan_id = ? AND file_id = ?", scanID, fileID).First(&file).Error; err != nil {
+		return ScanFile{}, fmt.Errorf("failed to get file %s in scan %d: %w", fileID, scanID, err)
+	}
+	return file, nil
+}
+
+func (i *Index) AddScanFinding(finding ScanFinding) error {
+	if err := i.DB.Create(&finding).Error; err != nil {
+		return fmt.Errorf("failed to add finding for scan %d: %w", finding.ScanID, err)
+	}
+	return nil
+}
+
+func (i *Index) ListScanFindings(scanID uint) ([]ScanFinding, error) {
+	var findings []ScanFinding
+	if err := i.DB.Where("scan_id = ?", scanID).Order("score DESC").Find(&findings).Error; err != nil {
+		return nil, fmt.Errorf("failed to list findings for scan %d: %w", scanID, err)
+	}
+	return findings, nil
+}
+
+// DiffScans compares any two completed snapshots by their normalized paths.
+func (i *Index) DiffScans(beforeID, afterID uint) ([]FileDiff, error) {
+	beforeRun, err := i.GetScan(beforeID)
+	if err != nil {
+		return nil, err
+	}
+	afterRun, err := i.GetScan(afterID)
+	if err != nil {
+		return nil, err
+	}
+	if beforeRun.Status != ScanStatusCompleted || afterRun.Status != ScanStatusCompleted {
+		return nil, fmt.Errorf("only completed scans can be compared")
+	}
+	before, err := i.GetScanFiles(beforeID)
+	if err != nil {
+		return nil, err
+	}
+	after, err := i.GetScanFiles(afterID)
+	if err != nil {
+		return nil, err
+	}
+	beforeRoots, err := i.GetScanRoots(beforeID)
+	if err != nil {
+		return nil, err
+	}
+	afterRoots, err := i.GetScanRoots(afterID)
+	if err != nil {
+		return nil, err
+	}
+	return CompareScanFilesWithinRoots(before, after, beforeRoots, afterRoots), nil
+}
+
+// CompareScanFiles computes deterministic path-based changes between snapshots.
+func CompareScanFiles(before, after []ScanFile) []FileDiff {
+	oldByPath := make(map[string]ScanFile, len(before))
+	newByPath := make(map[string]ScanFile, len(after))
+	for _, file := range before {
+		oldByPath[file.Path] = file
+	}
+	for _, file := range after {
+		newByPath[file.Path] = file
+	}
+
+	paths := make(map[string]struct{}, len(oldByPath)+len(newByPath))
+	for path := range oldByPath {
+		paths[path] = struct{}{}
+	}
+	for path := range newByPath {
+		paths[path] = struct{}{}
+	}
+	orderedPaths := make([]string, 0, len(paths))
+	for path := range paths {
+		orderedPaths = append(orderedPaths, path)
+	}
+	sort.Strings(orderedPaths)
+
+	diffs := make([]FileDiff, 0)
+	for _, path := range orderedPaths {
+		oldFile, hadOld := oldByPath[path]
+		newFile, hasNew := newByPath[path]
+		switch {
+		case !hadOld:
+			current := newFile
+			diffs = append(diffs, FileDiff{Kind: FileDiffAdded, Path: path, After: &current})
+		case !hasNew:
+			previous := oldFile
+			diffs = append(diffs, FileDiff{Kind: FileDiffRemoved, Path: path, Before: &previous})
+		default:
+			changes := changedScanFileFields(oldFile, newFile)
+			if len(changes) > 0 {
+				previous, current := oldFile, newFile
+				diffs = append(diffs, FileDiff{Kind: FileDiffChanged, Path: path, Before: &previous, After: &current, Changes: changes})
+			}
+		}
+	}
+	return diffs
+}
+
+// CompareScanFilesWithinRoots avoids treating an unscanned path as added or
+// removed when the two runs covered different root directories.
+func CompareScanFilesWithinRoots(before, after []ScanFile, beforeRoots, afterRoots []ScanRoot) []FileDiff {
+	diffs := CompareScanFiles(before, after)
+	filtered := diffs[:0]
+	for _, diff := range diffs {
+		switch diff.Kind {
+		case FileDiffAdded:
+			if pathCoveredByRoots(diff.Path, beforeRoots) {
+				filtered = append(filtered, diff)
+			}
+		case FileDiffRemoved:
+			if pathCoveredByRoots(diff.Path, afterRoots) {
+				filtered = append(filtered, diff)
+			}
+		default:
+			filtered = append(filtered, diff)
+		}
+	}
+	return filtered
+}
+
+func pathCoveredByRoots(path string, roots []ScanRoot) bool {
+	for _, root := range roots {
+		relative, err := filepath.Rel(root.Path, path)
+		if err == nil && relative != ".." && !filepath.IsAbs(relative) && !hasParentPrefix(relative) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasParentPrefix(path string) bool {
+	separator := string(filepath.Separator)
+	return len(path) >= 3 && path[:3] == ".."+separator
+}
+
+func changedScanFileFields(before, after ScanFile) []string {
+	changes := make([]string, 0)
+	if before.Name != after.Name {
+		changes = append(changes, "name")
+	}
+	if before.Size != after.Size {
+		changes = append(changes, "size")
+	}
+	if before.Extension != after.Extension {
+		changes = append(changes, "extension")
+	}
+	if before.MediaType != after.MediaType {
+		changes = append(changes, "media type")
+	}
+	if before.Duration != after.Duration {
+		changes = append(changes, "duration")
+	}
+	if before.Hash != after.Hash {
+		changes = append(changes, "fingerprint")
+	}
+	if !before.ModifiedAt.Equal(after.ModifiedAt) {
+		changes = append(changes, "modified time")
+	}
+	return changes
 }
 
 // AddFile adds a new file to the database.
@@ -46,6 +409,24 @@ func (i *Index) GetFileByID(id string) (FileMetadata, error) {
 		return FileMetadata{}, fmt.Errorf("failed to get file by ID %s: %w", id, result.Error)
 	}
 	return file, nil
+}
+
+// GetFilesByIDs retrieves indexed metadata for the requested file IDs in
+// chunks that remain below SQLite's bound-parameter limit.
+func (i *Index) GetFilesByIDs(ids []string) ([]FileMetadata, error) {
+	files := make([]FileMetadata, 0, len(ids))
+	for start := 0; start < len(ids); start += 500 {
+		end := start + 500
+		if end > len(ids) {
+			end = len(ids)
+		}
+		var batch []FileMetadata
+		if err := i.DB.Where("id IN ?", ids[start:end]).Find(&batch).Error; err != nil {
+			return nil, fmt.Errorf("failed to get indexed files: %w", err)
+		}
+		files = append(files, batch...)
+	}
+	return files, nil
 }
 
 // GetFileByPath retrieves a file by its path.
@@ -83,6 +464,24 @@ func (i *Index) SaveFile(file FileMetadata) error {
 	result := i.DB.Save(&file)
 	if result.Error != nil {
 		return fmt.Errorf("failed to update file: %w", result.Error)
+	}
+	return nil
+}
+
+// SaveFiles inserts or updates a batch of indexed files.
+func (i *Index) SaveFiles(files []FileMetadata) error {
+	if len(files) == 0 {
+		return nil
+	}
+	if err := i.DB.Transaction(func(tx *gorm.DB) error {
+		return tx.Clauses(clause.OnConflict{
+			Columns: []clause.Column{{Name: "id"}},
+			DoUpdates: clause.AssignmentColumns([]string{
+				"path", "name", "hash", "size", "extension", "media_type", "modified_at", "duration", "updated_at",
+			}),
+		}).CreateInBatches(&files, 75).Error
+	}); err != nil {
+		return fmt.Errorf("failed to save indexed file batch: %w", err)
 	}
 	return nil
 }
@@ -140,9 +539,21 @@ func (i *Index) DoesSimilarityFindingExists(ix, iy string) bool {
 	return true
 }
 
-// FlushDatabase deletes all files and similarity indices from the database.
+// FlushDatabase deletes all indexed files, scan history, and similarity findings.
 func (i *Index) FlushDatabase() error {
 	return i.DB.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Unscoped().Where("1 = 1").Delete(&ScanFinding{}).Error; err != nil {
+			return err
+		}
+		if err := tx.Unscoped().Where("1 = 1").Delete(&ScanFile{}).Error; err != nil {
+			return err
+		}
+		if err := tx.Unscoped().Where("1 = 1").Delete(&ScanRoot{}).Error; err != nil {
+			return err
+		}
+		if err := tx.Unscoped().Where("1 = 1").Delete(&ScanRun{}).Error; err != nil {
+			return err
+		}
 		if err := tx.Unscoped().Where("1 = 1").Delete(&FileMetadata{}).Error; err != nil {
 			return err
 		}

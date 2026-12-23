@@ -28,6 +28,8 @@ func setupApp() *cli.App {
 			&commandVersion,
 			&commandScan,
 			&commandExplore,
+			&commandScans,
+			&commandDiff,
 			&commandFlush,
 		},
 		Action: func(c *cli.Context) error {

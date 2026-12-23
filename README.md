@@ -2,46 +2,30 @@
 
 ## Overview
 
-MessMaid is a tool for searching for duplicate media files. It can scan specified directories, index files, and look for media file similarities.
+MessMaid is a local media catalog and duplicate-finding tool. It scans specified directories, stores a snapshot of supported media files in a SQLite index, and compares files for likely similarities.
 
 ## Features
 
-- Scan directories for media files
-- Index media files
-- Detect duplicate media files based on similarities
+- Scan directories for common video, audio, and image files
+- Keep completed scan snapshots in a SQLite index
+- Compare any two saved scans to report added, removed, and changed paths
+- Detect likely duplicate media files based on similarities
 
 ## Installation
 
 To install MessMaid, you need to have Go installed on your machine. You can download and install Go from [here](https://golang.org/dl/).
 
-Once you have Go installed, you can install MessMaid using the following command:
+Once you have Go installed, install the command with:
 
 ```sh
-go get github.com/messmaid
+go install github.com/praserx/messmaid/pkg/cmd@latest
 ```
+
+Releases use `v0.y.z` tags while MessMaid is before 1.0. Each tag creates a
+GitHub pre-release with a Linux amd64 archive and checksum. See
+[CHANGELOG.md](CHANGELOG.md) for changes.
 
 ## Usage
-
-### Basic Usage
-
-To use MessMaid, you need to specify the directory you want to scan. Here is an example:
-
-```go
-package main
-
-import (
-    "log"
-    "github.com/praserx/messmaid/pkg/index"
-)
-
-func main() {
-    directory := "/path/to/your/media/files"
-    err := index.Scan(directory)
-    if err != nil {
-        log.Fatal(err)
-    }
-}
-```
 
 ### Command Line Interface
 
@@ -63,57 +47,27 @@ To scan directories and index files, use the following command:
 messmaid scan /path/to/your/media/files
 ```
 
-### Advanced Usage
+Each successful scan gets an ID. List saved scans and compare any two completed snapshots with:
 
-#### Using the Scanner Package
-
-You can use the `scanner` package to perform more advanced scanning operations. Here is an example:
-
-```go
-package main
-
-import (
-    "log"
-    "github.com/praserx/messmaid/pkg/processor/scanner"
-)
-
-func main() {
-    directory := "/path/to/your/media/files"
-    s := scanner.NewScanner()
-    err := s.Scan(directory)
-    if err != nil {
-        log.Fatal(err)
-    }
-}
+```sh
+messmaid scans
+messmaid diff 1 2
 ```
 
-#### Using the Comparator Package
+Diffs match files by their normalized path. A file at a new path is reported as an addition, and its old path as a removal. Additions and removals are reported only when the path was within the other scan's roots. Failed scans are kept in the history but cannot be used for diffs. A process interruption can leave a scan marked as running.
 
-You can use the `comparator` package to compare media files and detect duplicates. Here is an example:
+Explore similar-file results and filter them by minimum file size with decimal
+units (`KB`, `MB`, `GB`, `TB`) or binary units (`KiB`, `MiB`, `GiB`, `TiB`):
 
-```go
-package main
-
-import (
-    "log"
-    "github.com/praserx/messmaid/pkg/processor/comparator"
-)
-
-func main() {
-    file1 := "/path/to/your/media/file1"
-    file2 := "/path/to/your/media/file2"
-    c := comparator.NewComparator()
-    isDuplicate, err := c.Compare(file1, file2)
-    if err != nil {
-        log.Fatal(err)
-    }
-    if isDuplicate {
-        log.Println("The files are duplicates.")
-    } else {
-        log.Println("The files are not duplicates.")
-    }
-}
+```sh
+messmaid explore --min-size 1GB
 ```
+
+Both files in a similarity match must meet the inclusive size threshold. Bare
+numbers are interpreted as bytes.
+
+The command line interface is the supported entry point. Go package API
+examples will be added once that API has a stable public contract.
 
 ## Contributing
 
