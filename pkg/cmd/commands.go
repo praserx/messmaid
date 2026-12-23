@@ -52,6 +52,7 @@ var commandScan = cli.Command{
 		if err != nil {
 			return fmt.Errorf("cannot open or create index file: %w", err)
 		}
+		defer idx.Close()
 
 		for i := 0; i < c.Args().Len(); i++ {
 			paths = append(paths, c.Args().Get(i))
@@ -105,6 +106,7 @@ var commandExplore = cli.Command{
 		if err != nil {
 			return fmt.Errorf("cannot open or create index file: %w", err)
 		}
+		defer idx.Close()
 
 		t := table.NewWriter()
 		t.SetOutputMirror(os.Stdout)
@@ -204,6 +206,7 @@ var commandScans = cli.Command{
 		if err != nil {
 			return fmt.Errorf("cannot open index file: %w", err)
 		}
+		defer idx.Close()
 		runs, err := idx.ListScans()
 		if err != nil {
 			return err
@@ -256,6 +259,7 @@ var commandDiff = cli.Command{
 		if err != nil {
 			return fmt.Errorf("cannot open index file: %w", err)
 		}
+		defer idx.Close()
 		diffs, err := idx.DiffScans(uint(beforeID), uint(afterID))
 		if err != nil {
 			return err
@@ -288,6 +292,7 @@ var commandPrune = cli.Command{
 		if err != nil {
 			return fmt.Errorf("cannot open index file: %w", err)
 		}
+		defer idx.Close()
 		pruned, err := idx.PruneCompletedScans(keep)
 		if err != nil {
 			return err
@@ -359,6 +364,7 @@ var commandFlush = cli.Command{
 		if err != nil {
 			return fmt.Errorf("cannot open or create index file: %w", err)
 		}
+		defer idx.Close()
 
 		return idx.FlushDatabase()
 	},

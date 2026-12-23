@@ -22,7 +22,8 @@ go install github.com/praserx/messmaid/pkg/cmd@latest
 ```
 
 Releases use `v0.y.z` tags while MessMaid is before 1.0. Each tag creates a
-GitHub pre-release with a Linux amd64 archive and checksum. See
+GitHub pre-release with Linux amd64, macOS arm64, and Windows amd64 archives
+and SHA-256 checksums. See
 [CHANGELOG.md](CHANGELOG.md) for changes.
 
 ## Usage
@@ -84,7 +85,11 @@ below 100 bytes add 1. For audio and video, equal durations add 3, differences
 up to 0.5 seconds add 2, and differences over 0.5 but below 3 seconds add 1.
 The maximum score is 12.
 `--similarity-score` filters `explore` output inclusively from 0 through 12;
-scans retain all nonzero candidate scores. Use `messmaid explore --similarity-score 6`
+scans store every nonzero score from their bounded candidate set. For large
+groups, MessMaid compares each file with up to 16 following entries in each
+basename, fingerprint, size, and duration ordering instead of checking every
+pair. This keeps dense groups from generating quadratic work and can omit some
+pairs in unusually large groups. Use `messmaid explore --similarity-score 6`
 to show matches scoring at least 6.
 
 Use `prune` to keep the newest 10 completed snapshots by default. Change the
@@ -96,6 +101,18 @@ messmaid prune --keep-scans 25
 
 `--keep-scans 0` removes every completed snapshot. Failed and running scan
 records are preserved.
+
+## SQLite index backups and upgrades
+
+MessMaid upgrades older SQLite index schemas automatically when it opens the
+database. Keep a backup before installing a newer version. The default index is
+`mmi.sqlite`; use the file specified by `--index` if you changed it. For a
+simple backup, stop MessMaid and copy the database file. Do not copy only the
+main database file while MessMaid is writing to it; use SQLite's online backup
+API or tool for a live backup.
+
+To restore a backup, stop MessMaid and replace the active index file with the
+saved copy. MessMaid does not currently provide a schema downgrade command.
 
 The command line interface is the supported entry point. Go package API
 examples will be added once that API has a stable public contract.

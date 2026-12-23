@@ -8,7 +8,7 @@
 
 ## Product and correctness
 
-- [x] Make `--similarity-score` an inclusive explore filter; scans retain all scored candidates.
+- [x] Make `--similarity-score` an inclusive explore filter and document bounded scan candidate generation.
 - [x] Clarify duplicate confidence: distinguish sampled fingerprints from full-content hashes; keep perceptual image, video, and audio matching out of current scope.
 - [x] Define scan behavior for symlinks, unreadable paths, cancellation, and process interruption; recover stale `running` scans.
 - [x] Add scan-history retention and a command to prune old snapshots.
@@ -16,10 +16,10 @@
 
 ## Scale and maintainability
 
-- [ ] Bound candidate-pair memory and avoid quadratic work for large groups of similar files.
-- [ ] Batch similarity writes and review SQLite indexes against real query patterns.
-- [ ] Add a database close method and document the SQLite migration and backup policy.
-- [ ] Add macOS and Windows release artifacts after choosing compatible native CGO runners.
+- [x] Bound candidate-pair memory and avoid quadratic work for large groups of similar files.
+- [x] Batch similarity writes and review SQLite indexes against real query patterns.
+- [x] Add a database close method and document the SQLite migration and backup policy.
+- [x] Add macOS and Windows release artifacts using native CGO runners.
 - [x] Add continuous integration for formatting, tests, static analysis, and builds.
 
 ## Documentation and UX

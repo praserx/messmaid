@@ -199,9 +199,39 @@ func TestCompareDoesNotMatchMissingNamesOrDurations(t *testing.T) {
 func TestCandidatePairsContextReturnsCancellation(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	_, err := candidatePairsContext(ctx, []index.ScanFile{{FileID: "one"}})
+	err := forEachCandidatePair(ctx, []index.ScanFile{{FileID: "one"}}, func(filePair) error {
+		return nil
+	})
 	if !errors.Is(err, context.Canceled) {
-		t.Fatalf("candidatePairsContext() error = %v, want context.Canceled", err)
+		t.Fatalf("forEachCandidatePair() error = %v, want context.Canceled", err)
+	}
+}
+
+func TestCandidatePairsAreBoundedForDenseGroups(t *testing.T) {
+	const fileCount = 5000
+	files := make([]index.ScanFile, fileCount)
+	for i := range files {
+		files[i] = index.ScanFile{
+			FileID:    fmt.Sprintf("file-%05d", i),
+			Name:      "same-name.jpg",
+			Hash:      "same-fingerprint",
+			Size:      1024,
+			MediaType: "image",
+		}
+	}
+	pairCount := 0
+	if err := forEachCandidatePair(context.Background(), files, func(filePair) error {
+		pairCount++
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	maxPairs := fileCount * candidateWindowSize * 3
+	if pairCount == 0 || pairCount > maxPairs {
+		t.Fatalf("generated %d candidates, want 1..%d for a dense group", pairCount, maxPairs)
+	}
+	if pairCount >= fileCount*(fileCount-1)/2 {
+		t.Fatalf("generated %d candidates, want sub-quadratic work", pairCount)
 	}
 }
 
@@ -210,8 +240,15 @@ func BenchmarkCandidateGenerationSparse(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		if pairs := candidatePairs(files); len(pairs) != 0 {
-			b.Fatalf("got %d candidates for a sparse fixture, want 0", len(pairs))
+		pairCount := 0
+		if err := forEachCandidatePair(context.Background(), files, func(filePair) error {
+			pairCount++
+			return nil
+		}); err != nil {
+			b.Fatal(err)
+		}
+		if pairCount != 0 {
+			b.Fatalf("got %d candidates for a sparse fixture, want 0", pairCount)
 		}
 	}
 }

@@ -17,6 +17,21 @@ type Index struct {
 	DB *gorm.DB
 }
 
+// Close releases the underlying SQLite connection pool.
+func (i *Index) Close() error {
+	if i == nil || i.DB == nil {
+		return nil
+	}
+	db, err := i.DB.DB()
+	if err != nil {
+		return fmt.Errorf("failed to access SQLite connection: %w", err)
+	}
+	if err := db.Close(); err != nil {
+		return fmt.Errorf("failed to close SQLite index: %w", err)
+	}
+	return nil
+}
+
 // New creates a new Index instance and initializes the database.
 func New(indexPath string) (*Index, error) {
 	config := gorm.Config{Logger: logger.Default.LogMode(logger.Silent)}
@@ -61,7 +76,39 @@ var migrations = []migration{{
 	apply: func(db *gorm.DB) error {
 		return db.AutoMigrate(&ScanRun{})
 	},
+}, {
+	version: 3,
+	apply:   applyQueryIndexMigration,
 }}
+
+func applyQueryIndexMigration(db *gorm.DB) error {
+	if err := db.AutoMigrate(&FileMetadata{}, &ScanRun{}, &ScanRoot{}, &ScanFile{}, &ScanFinding{}); err != nil {
+		return err
+	}
+	for _, obsolete := range []string{
+		"idx_file_metadata_id",
+		"idx_file_metadata_name",
+		"idx_file_metadata_size",
+		"idx_file_metadata_media_type",
+		"idx_file_metadata_modified_at",
+		"idx_file_metadata_duration",
+		"idx_scan_runs_started_at",
+		"idx_scan_runs_last_heartbeat_at",
+		"idx_scan_runs_status",
+		"idx_scan_roots_scan_id",
+		"idx_scan_roots_path",
+		"idx_scan_files_scan_id",
+		"idx_scan_files_path",
+		"idx_scan_files_file_id",
+		"idx_scan_files_media_type",
+		"idx_scan_findings_scan_id",
+	} {
+		if err := db.Exec("DROP INDEX IF EXISTS `" + obsolete + "`").Error; err != nil {
+			return fmt.Errorf("failed to remove obsolete index %s: %w", obsolete, err)
+		}
+	}
+	return nil
+}
 
 func applyMigrations(db *gorm.DB) error {
 	var current SchemaMigration
@@ -311,8 +358,18 @@ func (i *Index) GetScanFileByID(scanID uint, fileID string) (ScanFile, error) {
 }
 
 func (i *Index) AddScanFinding(finding ScanFinding) error {
-	if err := i.DB.Create(&finding).Error; err != nil {
-		return fmt.Errorf("failed to add finding for scan %d: %w", finding.ScanID, err)
+	return i.AddScanFindings([]ScanFinding{finding})
+}
+
+// AddScanFindings inserts findings in bounded batches and ignores duplicate
+// pairs, which can be emitted by more than one candidate feature group.
+func (i *Index) AddScanFindings(findings []ScanFinding) error {
+	if len(findings) == 0 {
+		return nil
+	}
+	const batchSize = 100
+	if err := i.DB.Clauses(clause.OnConflict{DoNothing: true}).CreateInBatches(&findings, batchSize).Error; err != nil {
+		return fmt.Errorf("failed to add scan findings: %w", err)
 	}
 	return nil
 }

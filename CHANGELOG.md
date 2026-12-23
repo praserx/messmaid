@@ -9,11 +9,14 @@ tags and are published as GitHub pre-releases.
 
 - Scan history and path-based diffs between completed snapshots.
 - Minimum file size filtering for similarity results.
-- GitHub Actions checks for tests, vet, and builds, plus tagged Linux releases.
+- Bounded similarity candidate generation and batched finding writes.
+- Query-focused SQLite indexes and a close method for the SQLite connection pool.
+- GitHub Actions checks for tests, vet, and builds, plus tagged Linux, macOS, and Windows releases.
 
 ### Changed
 
 - SQLite is the single index backend, with versioned schema migrations.
+- Existing SQLite indexes are upgraded automatically; backup guidance is documented.
 - The CLI is the documented entry point while the Go package API settles.
 
 ### Removed

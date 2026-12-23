@@ -106,7 +106,7 @@ func ScanContext(ctx context.Context, idx *index.Index, paths []string) (uint, e
 		return fail(err)
 	}
 	fmt.Printf(
-		"Scan %d timings: walk=%s index=%s compare=%s files=%d candidate-pairs=%d\n",
+		"Scan %d timings: walk=%s index=%s compare=%s files=%d candidate-checks=%d\n",
 		run.ID,
 		walkDuration.Round(time.Millisecond),
 		indexDuration.Round(time.Millisecond),

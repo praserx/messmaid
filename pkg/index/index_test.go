@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -78,6 +79,95 @@ func TestScanLifecycleAndRoots(t *testing.T) {
 	assert.NoError(t, err)
 	assert.Equal(t, ScanStatusCompleted, completed.Status)
 	assert.NotNil(t, completed.CompletedAt)
+}
+
+func TestAddScanFindingsWritesBatchesAndIgnoresDuplicates(t *testing.T) {
+	idx := setupTestDB(t)
+	run, err := idx.StartScan(nil)
+	assert.NoError(t, err)
+	findings := make([]ScanFinding, 251)
+	for i := range findings {
+		findings[i] = ScanFinding{ScanID: run.ID, IDx: fmt.Sprintf("left-%03d", i), IDy: fmt.Sprintf("right-%03d", i), Score: 6}
+	}
+	findings = append(findings, findings[0])
+	assert.NoError(t, idx.AddScanFindings(findings))
+	stored, err := idx.ListScanFindings(run.ID)
+	assert.NoError(t, err)
+	assert.Len(t, stored, 251)
+}
+
+func TestIndexCloseReleasesSQLiteDatabase(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "close.sqlite")
+	idx, err := New(path)
+	assert.NoError(t, err)
+	assert.NoError(t, idx.Close())
+
+	reopened, err := New(path)
+	assert.NoError(t, err)
+	assert.NoError(t, reopened.Close())
+}
+
+func TestQueryIndexesMatchSQLiteReadPatterns(t *testing.T) {
+	idx := setupTestDB(t)
+	tests := []struct {
+		name      string
+		query     string
+		args      []any
+		indexName string
+	}{
+		{
+			name:      "scan file lookup by scan and file ID",
+			query:     "SELECT * FROM scan_files WHERE scan_id = ? AND file_id = ?",
+			args:      []any{1, "file"},
+			indexName: "idx_scan_files_by_scan_file",
+		},
+		{
+			name:      "findings ordered by score within one scan",
+			query:     "SELECT * FROM scan_findings WHERE scan_id = ? ORDER BY score DESC",
+			args:      []any{1},
+			indexName: "idx_scan_findings_by_scan_score",
+		},
+		{
+			name:      "latest completed scan",
+			query:     "SELECT * FROM scan_runs WHERE status = ? ORDER BY id DESC LIMIT 1",
+			args:      []any{ScanStatusCompleted},
+			indexName: "idx_scan_runs_by_status_id",
+		},
+		{
+			name:      "stale running scan recovery",
+			query:     "SELECT * FROM scan_runs WHERE status = ? AND last_heartbeat_at < ?",
+			args:      []any{ScanStatusRunning, time.Now()},
+			indexName: "idx_scan_runs_by_status_heartbeat",
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			var plan []struct {
+				Detail string
+			}
+			if err := idx.DB.Raw("EXPLAIN QUERY PLAN "+test.query, test.args...).Scan(&plan).Error; err != nil {
+				t.Fatal(err)
+			}
+			for _, row := range plan {
+				if strings.Contains(row.Detail, test.indexName) {
+					return
+				}
+			}
+			t.Fatalf("query plan %v does not use index %s", plan, test.indexName)
+		})
+	}
+}
+
+func TestQueryIndexMigrationDropsUnusedLegacyIndexes(t *testing.T) {
+	idx := setupTestDB(t)
+	assert.NoError(t, idx.DB.Exec("CREATE INDEX idx_file_metadata_name ON file_metadata(name)").Error)
+	assert.NoError(t, idx.DB.Exec("CREATE INDEX idx_scan_files_file_id ON scan_files(file_id)").Error)
+	assert.NoError(t, applyQueryIndexMigration(idx.DB))
+	for _, obsolete := range []string{"idx_file_metadata_name", "idx_scan_files_file_id"} {
+		var count int64
+		assert.NoError(t, idx.DB.Raw("SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = ?", obsolete).Scan(&count).Error)
+		assert.Zero(t, count, "obsolete index %s remains", obsolete)
+	}
 }
 
 func TestRecoverStaleScansMarksOnlyExpiredRunsFailed(t *testing.T) {

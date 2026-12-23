@@ -9,8 +9,8 @@ permissions:
   contents: write
 
 jobs:
-  release:
-    runs-on: ubuntu-latest
+  verify:
+    runs-on: ubuntu-24.04
     steps:
       - name: Check out source
         uses: actions/checkout@v6
@@ -21,10 +21,7 @@ jobs:
           go-version-file: go.mod
           cache: true
 
-      - name: Verify release
-        run: go test ./...
-
-      - name: Build Linux amd64 archive
+      - name: Verify release tag
         shell: bash
         run: |
           if [[ ! "$GITHUB_REF_NAME" =~ ^v0\.[0-9]+\.[0-9]+$ ]]; then
@@ -32,14 +29,113 @@ jobs:
             exit 1
           fi
 
+      - name: Run unit tests
+        run: go test ./...
+
+      - name: Run Go vet
+        run: go vet ./...
+
+  build:
+    needs: verify
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            goos: linux
+            goarch: amd64
+            extension: ''
+          - runner: macos-15
+            goos: darwin
+            goarch: arm64
+            extension: ''
+          - runner: windows-2025
+            goos: windows
+            goarch: amd64
+            extension: .exe
+    runs-on: ${{ matrix.runner }}
+    env:
+      CGO_ENABLED: 1
+      GOOS: ${{ matrix.goos }}
+      GOARCH: ${{ matrix.goarch }}
+      BINARY_EXTENSION: ${{ matrix.extension }}
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v6
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Configure static MinGW runtime linkage
+        if: matrix.goos == 'windows'
+        shell: bash
+        run: echo "CGO_LDFLAGS=-static -static-libgcc -static-libstdc++" >> "$GITHUB_ENV"
+
+      - name: Build native CLI
+        shell: bash
+        run: |
           version="${GITHUB_REF_NAME#v}"
-          binary="messmaid_${version}_linux_amd64"
+          binary="messmaid_${version}_${GOOS}_${GOARCH}${BINARY_EXTENSION}"
           mkdir -p dist
-          CGO_ENABLED=1 go build -trimpath \
+          go build -trimpath \
             -ldflags "-s -w -X github.com/praserx/messmaid/pkg/version.Version=${version}" \
             -o "dist/${binary}" ./pkg/cmd
-          tar -czf "dist/${binary}.tar.gz" -C dist "${binary}"
-          (cd dist && sha256sum "${binary}.tar.gz" > checksums.txt)
+
+      - name: Check Windows binary runtime dependencies
+        if: matrix.goos == 'windows'
+        shell: bash
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          binary="messmaid_${version}_${GOOS}_${GOARCH}${BINARY_EXTENSION}"
+          if objdump -p "dist/${binary}" | grep -Eq 'DLL Name: (libgcc_s|libstdc\+\+|libwinpthread)'; then
+            echo "Windows release binary depends on a MinGW runtime DLL." >&2
+            exit 1
+          fi
+
+      - name: Archive Linux and macOS binaries
+        if: matrix.goos != 'windows'
+        shell: bash
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          binary="messmaid_${version}_${GOOS}_${GOARCH}${BINARY_EXTENSION}"
+          archive="messmaid_${version}_${GOOS}_${GOARCH}.tar.gz"
+          tar -czf "dist/${archive}" -C dist "${binary}"
+
+      - name: Archive Windows binary
+        if: matrix.goos == 'windows'
+        shell: pwsh
+        run: |
+          $version = $env:GITHUB_REF_NAME.Substring(1)
+          $binary = "messmaid_${version}_windows_amd64.exe"
+          $archive = "messmaid_${version}_windows_amd64.zip"
+          Compress-Archive -LiteralPath "dist/$binary" -DestinationPath "dist/$archive"
+
+      - name: Upload release archive
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-${{ matrix.goos }}-${{ matrix.goarch }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Download release archives
+        uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Create checksums
+        shell: bash
+        run: |
+          cd dist
+          sha256sum messmaid_*.tar.gz messmaid_*.zip > checksums.txt
 
       - name: Publish GitHub pre-release
         uses: softprops/action-gh-release@v3
@@ -49,4 +145,5 @@ jobs:
           generate_release_notes: true
           files: |
             dist/*.tar.gz
+            dist/*.zip
             dist/checksums.txt

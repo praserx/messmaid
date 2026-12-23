@@ -80,29 +80,39 @@ func CompareContext(ctx context.Context, idx *index.Index, scanID uint, wg *sync
 		return err
 	}
 
-	pairs, err := candidatePairsContext(ctx, files)
-	if err != nil {
-		return err
-	}
-	for _, pair := range pairs {
-		if err := ctx.Err(); err != nil {
+	findings := make([]index.ScanFinding, 0, findingWriteBatchSize)
+	flush := func() error {
+		if len(findings) == 0 {
+			return nil
+		}
+		if err := idx.AddScanFindings(findings); err != nil {
 			return err
 		}
+		findings = findings[:0]
+		return nil
+	}
+	err = forEachCandidatePair(ctx, files, func(pair filePair) error {
 		fx, fy := files[pair.first], files[pair.second]
 		status.Mutex.Lock()
 		status.File = fx.Path
 		status.Total++
 		status.Mutex.Unlock()
 		finding := compareFiles(scanID, fx, fy)
-		if finding.Score == 0 {
-			continue
+		if finding.Score > 0 {
+			findings = append(findings, finding)
+			if len(findings) == findingWriteBatchSize {
+				return flush()
+			}
 		}
-		if err := idx.AddScanFinding(finding); err != nil {
-			return err
-		}
+		return nil
+	})
+	if err != nil {
+		return err
 	}
-
-	return nil
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return flush()
 }
 
 func compareFiles(scanID uint, fx, fy index.ScanFile) index.ScanFinding {
@@ -135,24 +145,27 @@ type matchGroupKey struct {
 	value     string
 }
 
-// candidatePairs returns each same-media-type pair that can receive a
-// non-zero score. This avoids checking and persisting the overwhelmingly
-// common zero-score pairs for large libraries.
-func candidatePairs(files []index.ScanFile) []filePair {
-	pairs, _ := candidatePairsContext(context.Background(), files)
-	return pairs
-}
+const (
+	candidateWindowSize   = 16
+	findingWriteBatchSize = 250
+)
 
-func candidatePairsContext(ctx context.Context, files []index.ScanFile) ([]filePair, error) {
+// forEachCandidatePair emits bounded neighborhoods from each matching feature
+// index. A group with k identical values produces at most k*window candidate
+// edges instead of k*(k-1)/2 pairs. Pair generation is streamed to the caller,
+// so the complete candidate graph is never held in memory.
+func forEachCandidatePair(ctx context.Context, files []index.ScanFile, visit func(filePair) error) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	pairs := make(map[filePair]struct{})
-	add := func(first, second int) {
+	if visit == nil {
+		return errors.New("candidate pair visitor is nil")
+	}
+	emit := func(first, second int) error {
 		if first > second {
 			first, second = second, first
 		}
-		pairs[filePair{first: first, second: second}] = struct{}{}
+		return visit(filePair{first: first, second: second})
 	}
 
 	byName := make(map[matchGroupKey][]int)
@@ -160,7 +173,7 @@ func candidatePairsContext(ctx context.Context, files []index.ScanFile) ([]fileP
 	byMediaType := make(map[string][]int)
 	for i, file := range files {
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			return err
 		}
 		byMediaType[file.MediaType] = append(byMediaType[file.MediaType], i)
 		if file.Name != "" {
@@ -172,30 +185,40 @@ func candidatePairsContext(ctx context.Context, files []index.ScanFile) ([]fileP
 	}
 	for _, groups := range []map[matchGroupKey][]int{byName, byHash} {
 		for _, indices := range groups {
-			if err := addGroupPairs(ctx, indices, add); err != nil {
-				return nil, err
+			if err := emitGroupPairs(ctx, indices, candidateWindowSize, emit); err != nil {
+				return err
 			}
 		}
 	}
 
 	for mediaType, indices := range byMediaType {
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			return err
 		}
 		sortedBySize := append([]int(nil), indices...)
 		sort.Slice(sortedBySize, func(i, j int) bool {
-			return files[sortedBySize[i]].Size < files[sortedBySize[j]].Size
+			left, right := files[sortedBySize[i]].Size, files[sortedBySize[j]].Size
+			if left == right {
+				return sortedBySize[i] < sortedBySize[j]
+			}
+			return left < right
 		})
 		for i, first := range sortedBySize {
-			for _, second := range sortedBySize[i+1:] {
+			end := i + 1 + candidateWindowSize
+			if end > len(sortedBySize) {
+				end = len(sortedBySize)
+			}
+			for _, second := range sortedBySize[i+1 : end] {
 				if err := ctx.Err(); err != nil {
-					return nil, err
+					return err
 				}
 				diff := math.Abs(float64(files[first].Size) - float64(files[second].Size))
 				if diff >= 100 {
 					break
 				}
-				add(first, second)
+				if err := emit(first, second); err != nil {
+					return err
+				}
 			}
 		}
 
@@ -210,48 +233,48 @@ func candidatePairsContext(ctx context.Context, files []index.ScanFile) ([]fileP
 			}
 		}
 		sort.Slice(sortedByDuration, func(i, j int) bool {
-			return files[sortedByDuration[i]].Duration < files[sortedByDuration[j]].Duration
+			left, right := files[sortedByDuration[i]].Duration, files[sortedByDuration[j]].Duration
+			if left == right {
+				return sortedByDuration[i] < sortedByDuration[j]
+			}
+			return left < right
 		})
 		for i, first := range sortedByDuration {
-			for _, second := range sortedByDuration[i+1:] {
+			end := i + 1 + candidateWindowSize
+			if end > len(sortedByDuration) {
+				end = len(sortedByDuration)
+			}
+			for _, second := range sortedByDuration[i+1 : end] {
 				if err := ctx.Err(); err != nil {
-					return nil, err
+					return err
 				}
 				diff := files[second].Duration - files[first].Duration
 				if diff >= 3 {
 					break
 				}
-				add(first, second)
+				if err := emit(first, second); err != nil {
+					return err
+				}
 			}
 		}
 	}
 
-	ordered := make([]filePair, 0, len(pairs))
-	for pair := range pairs {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		ordered = append(ordered, pair)
-	}
-	sort.Slice(ordered, func(i, j int) bool {
-		if ordered[i].first == ordered[j].first {
-			return ordered[i].second < ordered[j].second
-		}
-		return ordered[i].first < ordered[j].first
-	})
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	return ordered, nil
+	return ctx.Err()
 }
 
-func addGroupPairs(ctx context.Context, indices []int, add func(int, int)) error {
+func emitGroupPairs(ctx context.Context, indices []int, window int, emit func(int, int) error) error {
 	for i, first := range indices {
-		for _, second := range indices[i+1:] {
-			if err := ctx.Err(); err != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		end := i + 1 + window
+		if end > len(indices) {
+			end = len(indices)
+		}
+		for _, second := range indices[i+1 : end] {
+			if err := emit(first, second); err != nil {
 				return err
 			}
-			add(first, second)
 		}
 	}
 	return nil
