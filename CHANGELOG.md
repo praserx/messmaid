@@ -11,6 +11,8 @@ tags and are published as GitHub pre-releases.
 - Minimum file size filtering for similarity results.
 - Bounded similarity candidate generation and batched finding writes.
 - Query-focused SQLite indexes and a close method for the SQLite connection pool.
+- Serialized SQLite writes and configured a lock wait to prevent scan-time
+  `database is locked` failures.
 - GitHub Actions checks for tests, vet, and builds, plus tagged Linux, macOS, and Windows releases.
 
 ### Changed

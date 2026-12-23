@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -105,6 +106,52 @@ func TestIndexCloseReleasesSQLiteDatabase(t *testing.T) {
 	reopened, err := New(path)
 	assert.NoError(t, err)
 	assert.NoError(t, reopened.Close())
+}
+
+func TestSQLiteConnectionPoolSerializesConcurrentWrites(t *testing.T) {
+	idx := setupTestDB(t)
+	sqlDB, err := idx.DB.DB()
+	assert.NoError(t, err)
+	assert.Equal(t, 1, sqlDB.Stats().MaxOpenConnections)
+	var busyTimeout int
+	assert.NoError(t, idx.DB.Raw("PRAGMA busy_timeout").Scan(&busyTimeout).Error)
+	assert.Equal(t, 5000, busyTimeout)
+
+	run, err := idx.StartScan(nil)
+	assert.NoError(t, err)
+	const workers = 8
+	const writesPerWorker = 8
+	errorsFound := make(chan error, workers*writesPerWorker*2+workers)
+	var group sync.WaitGroup
+	group.Add(workers)
+	for worker := 0; worker < workers; worker++ {
+		go func(worker int) {
+			defer group.Done()
+			for write := 0; write < writesPerWorker; write++ {
+				id := fmt.Sprintf("file-%d-%d", worker, write)
+				path := fmt.Sprintf("/library/%s.jpg", id)
+				if err := idx.SaveFile(FileMetadata{ID: id, Path: path}); err != nil {
+					errorsFound <- err
+					return
+				}
+				if err := idx.SaveScanFile(ScanFile{ScanID: run.ID, FileID: id, Path: path}); err != nil {
+					errorsFound <- err
+					return
+				}
+			}
+			if err := idx.HeartbeatScan(run.ID); err != nil {
+				errorsFound <- err
+			}
+		}(worker)
+	}
+	group.Wait()
+	close(errorsFound)
+	for err := range errorsFound {
+		t.Errorf("concurrent SQLite write failed: %v", err)
+	}
+	count, err := idx.GetScanFilesCount(run.ID)
+	assert.NoError(t, err)
+	assert.EqualValues(t, workers*writesPerWorker, count)
 }
 
 func TestQueryIndexesMatchSQLiteReadPatterns(t *testing.T) {

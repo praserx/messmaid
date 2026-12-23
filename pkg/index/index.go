@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"sort"
+	"strings"
 	"time"
 
 	"gorm.io/driver/sqlite"
@@ -36,21 +37,39 @@ func (i *Index) Close() error {
 func New(indexPath string) (*Index, error) {
 	config := gorm.Config{Logger: logger.Default.LogMode(logger.Silent)}
 
-	db, err := gorm.Open(sqlite.Open(indexPath), &config)
+	db, err := gorm.Open(sqlite.Open(sqliteDataSource(indexPath)), &config)
 	if err != nil {
 		return nil, err
 	}
+	sqlDB, err := db.DB()
+	if err != nil {
+		return nil, fmt.Errorf("failed to access SQLite connection pool: %w", err)
+	}
+	// Scans save files from concurrent workers, while heartbeat updates may also
+	// write. SQLite permits one writer, so serialize this process's connections.
+	sqlDB.SetMaxOpenConns(1)
+	sqlDB.SetMaxIdleConns(1)
 
 	if err := db.AutoMigrate(&SchemaMigration{}); err != nil {
+		_ = sqlDB.Close()
 		return nil, fmt.Errorf("failed to initialize migration table: %w", err)
 	}
 	if err := applyMigrations(db); err != nil {
+		_ = sqlDB.Close()
 		return nil, fmt.Errorf("failed to migrate index: %w", err)
 	}
 
 	return &Index{
 		DB: db,
 	}, nil
+}
+
+func sqliteDataSource(indexPath string) string {
+	separator := "?"
+	if strings.Contains(indexPath, "?") {
+		separator = "&"
+	}
+	return indexPath + separator + "cache=shared&_busy_timeout=5000&_txlock=immediate"
 }
 
 type migration struct {
