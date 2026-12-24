@@ -11,12 +11,24 @@ var flagIndexFile = &cli.StringFlag{
 	Value:   "mmi.sqlite",
 }
 
-// flagSimilarityScore is an integer flag that specifies the minimum similarity score
-// required to index or print. It can be set using the --similarity-score or -s
-// command-line options. The default value is 0.
+// flagSimilarityScore filters explore output by the inclusive minimum score.
 var flagSimilarityScore = &cli.IntFlag{
 	Name:    "similarity-score",
-	Usage:   "minimum similarity score to index or print",
+	Usage:   "only show matches scoring at least this value (0-12)",
 	Aliases: []string{"s"},
 	Value:   0,
+}
+
+// flagMinimumSize limits explore results to matches where both files meet the
+// requested minimum size. Values accept bytes and decimal or binary units.
+var flagMinimumSize = &cli.StringFlag{
+	Name:  "min-size",
+	Usage: "only show matches where both files meet this minimum size (e.g. 1GB, 500MiB)",
+	Value: "0B",
+}
+
+var flagKeepScans = &cli.IntFlag{
+	Name:  "keep-scans",
+	Usage: "keep this many most recent completed scan snapshots (0 removes all completed snapshots)",
+	Value: 10,
 }
