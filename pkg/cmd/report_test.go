@@ -56,9 +56,23 @@ func TestBuildAndWriteHTMLReport(t *testing.T) {
 	if report.ScoreBins[8].Count != 1 {
 		t.Fatalf("score 9 count = %d, want 1", report.ScoreBins[8].Count)
 	}
+	if len(report.CandidateFiles) != 2 || report.CandidateFiles[0].Size != first.Size || report.CandidateFiles[1].Size != second.Size {
+		t.Fatalf("candidate files were not sorted largest first: %#v", report.CandidateFiles)
+	}
 	wantCommand := "rm -i -- " + shellQuote(first.Path)
 	if report.Findings[0].First.RemoveCommand != wantCommand {
 		t.Fatalf("remove command = %q, want %q", report.Findings[0].First.RemoveCommand, wantCommand)
+	}
+
+	allReport, err := buildReportData(idx, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(allReport.CandidateFiles) != 3 {
+		t.Fatalf("candidate file count = %d, want 3", len(allReport.CandidateFiles))
+	}
+	if allReport.CandidateFiles[1].Path != second.Path || allReport.CandidateFiles[1].FindingCount != 2 || allReport.CandidateFiles[1].BestScore != 9 {
+		t.Fatalf("shared candidate was not aggregated correctly: %#v", allReport.CandidateFiles[1])
 	}
 
 	outputPath := filepath.Join(t.TempDir(), "report.html")
@@ -70,7 +84,7 @@ func TestBuildAndWriteHTMLReport(t *testing.T) {
 		t.Fatal(err)
 	}
 	html := string(contents)
-	for _, want := range []string{"MessMaid findings", "Similarity score distribution", "Copy rm command", "rm -i --", "Score 9", "Potential space in smaller files"} {
+	for _, want := range []string{"MessMaid findings", "Similarity score distribution", "Files to review", "Minimum size", "Maximum size", "All sizes", "Largest first", "Smallest first", "Copy rm command", "rm -i --", "Score 9", "Potential space in smaller files"} {
 		if !strings.Contains(html, want) {
 			t.Errorf("HTML report does not contain %q", want)
 		}

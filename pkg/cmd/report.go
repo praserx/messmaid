@@ -6,6 +6,7 @@ import (
 	"html/template"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
@@ -75,6 +76,7 @@ type reportData struct {
 	MinimumSize               string
 	MaximumScoreBin           int
 	ScoreBins                 []reportScoreBin
+	CandidateFiles            []reportCandidate
 	Findings                  []reportFinding
 }
 
@@ -99,6 +101,15 @@ type reportFile struct {
 	Path          string
 	Size          int64
 	Formatted     string
+	RemoveCommand string
+}
+
+type reportCandidate struct {
+	Path          string
+	Size          int64
+	Formatted     string
+	BestScore     int
+	FindingCount  int
 	RemoveCommand string
 }
 
@@ -143,6 +154,7 @@ func buildReportData(idx *index.Index, minimumScore int, minimumSize int64) (rep
 		MaximumScoreBin: 1,
 	}
 	uniqueFiles := make(map[string]struct{})
+	candidateFiles := make(map[string]*reportCandidate)
 
 	for score := 1; score <= 12; score++ {
 		report.ScoreBins[score-1] = reportScoreBin{Score: score}
@@ -186,16 +198,46 @@ func buildReportData(idx *index.Index, minimumScore int, minimumSize int64) (rep
 		}
 		uniqueFiles[first.Path] = struct{}{}
 		uniqueFiles[second.Path] = struct{}{}
+		addReportCandidate(candidateFiles, first, finding.Score)
+		addReportCandidate(candidateFiles, second, finding.Score)
 	}
 
 	report.AffectedFileCount = len(uniqueFiles)
 	report.PotentialReclaimFormatted = formatReportBytes(report.PotentialReclaimBytes)
+	report.CandidateFiles = make([]reportCandidate, 0, len(candidateFiles))
+	for _, candidate := range candidateFiles {
+		report.CandidateFiles = append(report.CandidateFiles, *candidate)
+	}
+	sort.Slice(report.CandidateFiles, func(left, right int) bool {
+		if report.CandidateFiles[left].Size != report.CandidateFiles[right].Size {
+			return report.CandidateFiles[left].Size > report.CandidateFiles[right].Size
+		}
+		return report.CandidateFiles[left].Path < report.CandidateFiles[right].Path
+	})
 	for _, bin := range report.ScoreBins {
 		if bin.Count > report.MaximumScoreBin {
 			report.MaximumScoreBin = bin.Count
 		}
 	}
 	return report, nil
+}
+
+func addReportCandidate(candidates map[string]*reportCandidate, file index.ScanFile, score int) {
+	candidate, exists := candidates[file.Path]
+	if !exists {
+		candidate = &reportCandidate{
+			Path:          file.Path,
+			Size:          file.Size,
+			Formatted:     formatReportBytes(file.Size),
+			BestScore:     score,
+			RemoveCommand: "rm -i -- " + shellQuote(file.Path),
+		}
+		candidates[file.Path] = candidate
+	}
+	candidate.FindingCount++
+	if score > candidate.BestScore {
+		candidate.BestScore = score
+	}
 }
 
 func newReportFile(path string, size int64) reportFile {
@@ -273,6 +315,10 @@ var htmlReportTemplate = template.Must(template.New("report").Parse(`<!doctype h
     .note { border-left: 4px solid #d6a64a; background: #fff8e9; color: #473713; padding: 12px 14px; border-radius: 4px 8px 8px 4px; }
     .toolbar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 12px; }
     .toolbar input { width: min(100%, 380px); padding: 10px 12px; border: 1px solid var(--line); border-radius: 8px; font: inherit; }
+    .filters { display: flex; flex-wrap: wrap; align-items: end; gap: 9px; }
+    .filters label { color: var(--muted); font-size: .82rem; }
+    .filters input, .filters select { display: block; min-width: 125px; margin-top: 3px; padding: 8px 9px; border: 1px solid var(--line); border-radius: 7px; background: #fff; color: var(--ink); font: inherit; }
+    .filter-error { min-height: 1.4em; color: #a13e30; font-size: .85rem; }
     .table-wrap { overflow-x: auto; }
     table { width: 100%; border-collapse: collapse; min-width: 900px; }
     th, td { padding: 13px 12px; border-bottom: 1px solid var(--line); text-align: left; vertical-align: top; }
@@ -313,6 +359,42 @@ var htmlReportTemplate = template.Must(template.New("report").Parse(`<!doctype h
       <label>Score {{.Score}}</label><progress value="{{.Count}}" max="{{$.MaximumScoreBin}}">{{.Count}}</progress><b>{{.Count}}</b>
       {{end}}
     </div>
+  </section>
+
+  <section class="card" aria-labelledby="candidate-files-heading">
+    <div class="toolbar">
+      <div>
+        <h2 id="candidate-files-heading">Files to review</h2>
+        <span class="muted" id="candidate-count" aria-live="polite">Showing {{len .CandidateFiles}} of {{.AffectedFileCount}} candidate files</span>
+      </div>
+      <div class="filters">
+        <label>Minimum size<input id="candidate-min-size" type="text" inputmode="decimal" placeholder="e.g. 1GB" autocomplete="off"></label>
+        <label>Maximum size<input id="candidate-max-size" type="text" inputmode="decimal" placeholder="e.g. 2GB" autocomplete="off"></label>
+        <button type="button" id="clear-size-limits">All sizes</button>
+        <label>Sort by<select id="candidate-sort"><option value="largest">Largest first</option><option value="smallest">Smallest first</option><option value="score">Highest score</option></select></label>
+        <label>Path<input id="candidate-search" type="search" placeholder="Filter paths" autocomplete="off"></label>
+      </div>
+    </div>
+    <p class="filter-error" id="candidate-filter-error" role="status"></p>
+    {{if .CandidateFiles}}
+    <div class="table-wrap">
+      <table class="candidate-table">
+        <thead><tr><th>File</th><th>Size</th><th>Best score</th><th>Matches</th><th>Action</th></tr></thead>
+        <tbody id="candidate-files">
+          {{range .CandidateFiles}}
+          <tr class="candidate-row" data-size="{{.Size}}" data-score="{{.BestScore}}">
+            <td><span class="path">{{.Path}}</span></td>
+            <td>{{.Formatted}}</td>
+            <td><span class="score">{{.BestScore}} / 12</span></td>
+            <td>{{.FindingCount}}</td>
+            <td><button type="button" class="copy-command" data-command="{{.RemoveCommand}}">Copy rm command</button></td>
+          </tr>
+          {{end}}
+        </tbody>
+      </table>
+    </div>
+    {{else}}<p class="empty">No candidate files in this report.</p>{{end}}
+    <p class="muted">Size limits are inclusive. Blank limits show all sizes. Size units match the CLI, including GB and GiB.</p>
   </section>
 
   <section class="card" aria-labelledby="findings-heading">
@@ -379,6 +461,78 @@ var htmlReportTemplate = template.Must(template.New("report").Parse(`<!doctype h
         row.hidden = !row.textContent.toLocaleLowerCase().includes(query);
       });
     });
+  }
+
+  const candidateBody = document.getElementById('candidate-files');
+  if (candidateBody) {
+    const minInput = document.getElementById('candidate-min-size');
+    const maxInput = document.getElementById('candidate-max-size');
+    const pathInput = document.getElementById('candidate-search');
+    const sortInput = document.getElementById('candidate-sort');
+    const countLabel = document.getElementById('candidate-count');
+    const errorLabel = document.getElementById('candidate-filter-error');
+    const rows = Array.from(candidateBody.querySelectorAll('.candidate-row'));
+    const parseSize = input => {
+      const value = input.trim();
+      if (!value) return null;
+      const match = value.match(/^((?:\d+(?:\.\d*)?|\.\d+))\s*(B|KB|MB|GB|TB|KIB|MIB|GIB|TIB)?$/i);
+      if (!match) return NaN;
+      const units = { B: 1, KB: 1000, MB: 1000000, GB: 1000000000, TB: 1000000000000, KIB: 1024, MIB: 1048576, GIB: 1073741824, TIB: 1099511627776 };
+      const amount = Number(match[1]);
+      const multiplier = units[(match[2] || 'B').toUpperCase()];
+      const result = Math.ceil(amount * multiplier);
+      return Number.isFinite(result) ? result : NaN;
+    };
+    const markInvalid = (input, invalid) => {
+      if (invalid) input.setAttribute('aria-invalid', 'true');
+      else input.removeAttribute('aria-invalid');
+    };
+    const applyCandidateFilters = () => {
+      const min = parseSize(minInput.value);
+      const max = parseSize(maxInput.value);
+      const badMin = Number.isNaN(min);
+      const badMax = Number.isNaN(max);
+      markInvalid(minInput, badMin);
+      markInvalid(maxInput, badMax);
+      if (badMin || badMax || (min !== null && max !== null && min > max)) {
+        errorLabel.textContent = badMin || badMax ? 'Enter a size such as 1GB or 500MiB.' : 'Minimum size must not exceed maximum size.';
+        countLabel.textContent = 'Fix the size limits to filter files';
+        return;
+      }
+      errorLabel.textContent = '';
+      const query = pathInput.value.trim().toLocaleLowerCase();
+      const mode = sortInput.value;
+      const ordered = rows.slice().sort((first, second) => {
+        const firstSize = Number(first.dataset.size);
+        const secondSize = Number(second.dataset.size);
+        let difference = mode === 'smallest' ? firstSize - secondSize : secondSize - firstSize;
+        if (mode === 'score') {
+          difference = Number(second.dataset.score) - Number(first.dataset.score) || secondSize - firstSize;
+        }
+        if (difference !== 0) return difference;
+        return first.querySelector('.path').textContent.localeCompare(second.querySelector('.path').textContent);
+      });
+      let shown = 0;
+      ordered.forEach(row => {
+        const size = Number(row.dataset.size);
+        const pathMatches = row.textContent.toLocaleLowerCase().includes(query);
+        const sizeMatches = (min === null || size >= min) && (max === null || size <= max);
+        row.hidden = !(pathMatches && sizeMatches);
+        if (!row.hidden) shown++;
+        candidateBody.appendChild(row);
+      });
+      countLabel.textContent = 'Showing ' + shown + ' of ' + rows.length + ' candidate files';
+    };
+    [minInput, maxInput, pathInput, sortInput].forEach(input => {
+      input.addEventListener('input', applyCandidateFilters);
+      input.addEventListener('change', applyCandidateFilters);
+    });
+    document.getElementById('clear-size-limits').addEventListener('click', () => {
+      minInput.value = '';
+      maxInput.value = '';
+      applyCandidateFilters();
+    });
+    applyCandidateFilters();
   }
 </script>
 </body>
