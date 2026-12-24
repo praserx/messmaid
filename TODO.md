@@ -26,5 +26,5 @@
 
 - [x] Remove examples that called APIs that do not exist.
 - [x] Correct the installation module path.
-- [ ] Document supported CLI flags and the scoring rules with examples.
-- [ ] Add accurate Go package examples if the library API is intended to be public.
+- [x] Document supported CLI commands, flags, and scoring rules with examples.
+- [x] State that the CLI is supported and defer Go package examples until a stable public API contract exists.

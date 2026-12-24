@@ -22,6 +22,8 @@ tags and are published as GitHub pre-releases.
 - SQLite is the single index backend, with versioned schema migrations.
 - Existing SQLite indexes are upgraded automatically; backup guidance is documented.
 - The CLI is the documented entry point while the Go package API settles.
+- CLI help now clarifies scan arguments and the data-clearing behavior of `flush`;
+  README documents supported flags and scoring examples.
 
 ### Removed
 

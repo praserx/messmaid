@@ -65,32 +65,93 @@ active scan and marks it failed. If the process is killed before it can record
 failure, the next scan or `scans` command marks runs without a heartbeat for two
 minutes as failed.
 
-Explore similar-file results and filter them by minimum file size with decimal
-units (`KB`, `MB`, `GB`, `TB`) or binary units (`KiB`, `MiB`, `GiB`, `TiB`):
+### Commands and options
+
+See all available commands or the options for one command with:
 
 ```sh
-messmaid explore --min-size 1GB
+messmaid --help
+messmaid report --help
 ```
 
-Both files in a similarity match must meet the inclusive size threshold. Bare
-numbers are interpreted as bytes.
+| Command | Arguments | Purpose |
+| --- | --- | --- |
+| `version` | none | Print the program version. |
+| `scan <root>...` | One or more directory roots. | Scan all supplied roots in one snapshot and compare their files with each other. |
+| `explore` | none | Show findings from the latest completed scan (or legacy findings when an older index has no scan history). |
+| `report` | none | Write an HTML report for the latest completed scan. |
+| `scans` | none | List saved scan snapshots and their status. |
+| `diff <older-id> <newer-id>` | Two completed scan IDs. | Compare snapshots by normalized path. |
+| `prune` | none | Delete completed snapshots beyond the retention count. |
+| `flush` | none | Clear indexed files, findings, and scan history from the selected SQLite index. It does not prompt for confirmation. |
 
-Similarity scores are heuristic, not proof that two files are duplicates. The
-score combines basename, size, duration for audio/video, and a sampled
-fingerprint made from the first and last 128 bytes. The sample is not a full
-content hash, and MessMaid does not currently do perceptual image, video, or
-audio matching. A matching basename and fingerprint each add 3 points. Equal
-sizes add 3, differences up to 10 bytes add 2, and differences over 10 but
-below 100 bytes add 1. For audio and video, equal durations add 3, differences
-up to 0.5 seconds add 2, and differences over 0.5 but below 3 seconds add 1.
-The maximum score is 12.
-`--similarity-score` filters `explore` output inclusively from 0 through 12;
-scans store every nonzero score from their bounded candidate set. For large
-groups, MessMaid compares each file with up to 16 following entries in each
-basename, fingerprint, size, and duration ordering instead of checking every
-pair. This keeps dense groups from generating quadratic work and can omit some
-pairs in unusually large groups. Use `messmaid explore --similarity-score 6`
-to show matches scoring at least 6.
+| Option | Commands | Default and behavior |
+| --- | --- | --- |
+| `--index PATH`, `-i PATH` | All database commands; may be placed before or after the command. | `mmi.sqlite` in the current working directory. |
+| `--similarity-score N`, `-s N` | `explore`, `report` | `0`; inclusive minimum score from 0 to 12. |
+| `--min-size SIZE` | `explore`, `report` | `0B`; both files in a match must meet the inclusive size threshold. |
+| `--output FILE`, `-o FILE` | `report` | `messmaid-report.html` in the current working directory. |
+| `--keep-scans N` | `prune` | `10`; `0` removes every completed snapshot. Failed and running snapshots are preserved. |
+| `--help`, `-h` | All commands | Show help. |
+| `--version`, `-v` | Application | Print the version. |
+
+Examples:
+
+```sh
+# Scan multiple locations together so findings can compare across all roots.
+messmaid --index /data/messmaid.sqlite scan /media/photos /backup/photos
+
+# Show matches scoring at least 8 where both files are at least 1 GiB.
+messmaid explore -i /data/messmaid.sqlite --similarity-score 8 --min-size 1GiB
+
+# Create a report for the latest completed scan.
+messmaid report -i /data/messmaid.sqlite --output ./messmaid-report.html
+
+# Compare two saved snapshots and keep the newest 25 completed snapshots.
+messmaid diff -i /data/messmaid.sqlite 12 13
+messmaid prune -i /data/messmaid.sqlite --keep-scans 25
+```
+
+`--min-size` accepts bare byte counts, `B`, decimal units (`KB`, `MB`, `GB`,
+`TB`), and binary units (`KiB`, `MiB`, `GiB`, `TiB`). Fractional values such as
+`1.5GB` are accepted. Size filters in `explore` and the report command apply to
+both files in each finding. The HTML report's browser min/max controls are
+inclusive per-file filters for its review queue; they leave the group and pair
+details available for context.
+
+### Similarity scores
+
+Similarity scores are heuristic evidence, not proof that files are duplicates.
+MessMaid only compares files from the same broad media type. Each score is the
+sum of these components:
+
+| Signal | 3 points | 2 points | 1 point | 0 points |
+| --- | --- | --- | --- | --- |
+| File name | Exact name match (including extension and case). | — | — | Different names. |
+| Sampled fingerprint | Exact match. | — | — | Different samples or missing sample. |
+| File size | Equal sizes. | Difference of 1–10 bytes. | Difference of 11–99 bytes. | Difference of 100 bytes or more. |
+| Duration (audio/video only) | Equal valid recorded durations. | Nonzero difference up to and including 0.5 seconds. | Difference over 0.5 and under 3 seconds. | Missing/invalid duration or difference of 3 seconds or more. |
+
+The fingerprint is derived from the first and last 128 bytes; it is not a full
+content hash. There is no perceptual image, video, or audio matching. Audio and
+video can score up to 12. Images do not use duration and can score up to 9.
+Score 0 findings are not stored.
+
+For example, two audio files with the same name and sampled fingerprint, sizes
+7 bytes apart, and durations 0.2 seconds apart score `3 + 3 + 2 + 2 = 10`.
+`--similarity-score 10` includes that finding; `--similarity-score 11` does
+not. For an image pair, an exact name, fingerprint, and size can score 9, the
+maximum for images.
+
+The comparator builds candidates from exact-name groups, exact-fingerprint
+groups, close-size neighborhoods, and (for audio/video) close-duration
+neighborhoods. To bound work, it checks at most 16 following entries per
+group or ordered neighborhood rather than every possible pair. Dense groups
+can therefore omit some pairs. `--similarity-score` filters the nonzero
+findings that were found; it does not change candidate generation.
+
+Any command error exits with status 1. Run the command-specific `--help` for
+the current usage text and options.
 
 Generate a self-contained HTML report for the latest completed scan, with
 summary statistics, a score chart, connected match groups, and a file review
@@ -133,8 +194,9 @@ API or tool for a live backup.
 To restore a backup, stop MessMaid and replace the active index file with the
 saved copy. MessMaid does not currently provide a schema downgrade command.
 
-The command line interface is the supported entry point. Go package API
-examples will be added once that API has a stable public contract.
+The command line interface is the supported entry point. The Go packages do
+not yet have a stable public API contract, so package examples are deferred
+until that contract is defined.
 
 ## Contributing
 

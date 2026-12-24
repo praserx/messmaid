@@ -34,8 +34,9 @@ var commandVersion = cli.Command{
 // 3. Analyzes the indexed files for similarities.
 // The command returns an error if any of these steps fail.
 var commandScan = cli.Command{
-	Name:  "scan",
-	Usage: "scan directories, index files, and analyze file similarities",
+	Name:      "scan",
+	Usage:     "scan directories, index files, and analyze file similarities",
+	ArgsUsage: "<root> [<root>...]",
 	Flags: []cli.Flag{
 		flagIndexFile,
 	},
@@ -83,7 +84,7 @@ var commandScan = cli.Command{
 // The command returns an error if it fails to open or create the index file.
 var commandExplore = cli.Command{
 	Name:  "explore",
-	Usage: "get overall results",
+	Usage: "show similarity findings from the latest completed scan",
 	Flags: []cli.Flag{
 		flagIndexFile,
 		flagSimilarityScore,
@@ -338,21 +339,11 @@ func formatDiffDetails(diff index.FileDiff) string {
 	return strings.Join(values, "; ")
 }
 
-// commandFlush is a cli.Command that defines the "flush" command.
-// This command is used to flush the index. It takes no flags and
-// performs the action of flushing the database associated with the
-// specified index file.
-//
-// Usage: flush index
-//
-// The action function attempts to open or create the index file
-// specified by the "index" flag. If successful, it calls the
-// FlushDatabase method on the index. If an error occurs while
-// opening or creating the index file, it returns an error indicating
-// the failure.
+// commandFlush clears all indexed file metadata, similarity findings, and scan
+// history from the selected SQLite index. The index schema itself is preserved.
 var commandFlush = cli.Command{
 	Name:  "flush",
-	Usage: "flush index",
+	Usage: "clear indexed files, findings, and scan history",
 	Flags: []cli.Flag{
 		flagIndexFile,
 	},
