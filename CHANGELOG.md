@@ -13,6 +13,8 @@ tags and are published as GitHub pre-releases.
 - Query-focused SQLite indexes and a close method for the SQLite connection pool.
 - Serialized SQLite writes and configured a lock wait to prevent scan-time
   `database is locked` failures.
+- Self-contained HTML reports with scan statistics, searchable findings, and
+  copyable per-file removal commands.
 - GitHub Actions checks for tests, vet, and builds, plus tagged Linux, macOS, and Windows releases.
 
 ### Changed

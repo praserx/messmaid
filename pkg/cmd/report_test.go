@@ -1,0 +1,91 @@
+package main
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/praserx/messmaid/pkg/index"
+)
+
+func TestShellQuoteBuildsSafePOSIXArgument(t *testing.T) {
+	got := shellQuote("/media/family album/o'hare.jpg")
+	want := "'/media/family album/o'\\''hare.jpg'"
+	if got != want {
+		t.Fatalf("shellQuote() = %q, want %q", got, want)
+	}
+}
+
+func TestBuildAndWriteHTMLReport(t *testing.T) {
+	idx, err := index.New(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = idx.Close() })
+
+	run, err := idx.StartScan([]string{t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	first := index.ScanFile{ScanID: run.ID, FileID: "first", Path: "/photos/<img src=x onerror=alert(1)>'one.jpg", Size: 1_000_000}
+	second := index.ScanFile{ScanID: run.ID, FileID: "second", Path: "/photos/second.jpg", Size: 900_000}
+	third := index.ScanFile{ScanID: run.ID, FileID: "third", Path: "/photos/third.jpg", Size: 4_000}
+	for _, file := range []index.ScanFile{first, second, third} {
+		if err := idx.SaveScanFile(file); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := idx.AddScanFindings([]index.ScanFinding{
+		{ScanID: run.ID, IDx: first.FileID, IDy: second.FileID, Score: 9, NameMatchScore: 3, HashMatchScore: 3},
+		{ScanID: run.ID, IDx: second.FileID, IDy: third.FileID, Score: 5},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := idx.CompleteScan(run.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	report, err := buildReportData(idx, 6, 10_000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if report.FindingCount != 1 || report.AffectedFileCount != 2 || report.PotentialReclaimBytes != 900_000 {
+		t.Fatalf("unexpected report summary: findings=%d files=%d potential=%d", report.FindingCount, report.AffectedFileCount, report.PotentialReclaimBytes)
+	}
+	if report.ScoreBins[8].Count != 1 {
+		t.Fatalf("score 9 count = %d, want 1", report.ScoreBins[8].Count)
+	}
+	wantCommand := "rm -i -- " + shellQuote(first.Path)
+	if report.Findings[0].First.RemoveCommand != wantCommand {
+		t.Fatalf("remove command = %q, want %q", report.Findings[0].First.RemoveCommand, wantCommand)
+	}
+
+	outputPath := filepath.Join(t.TempDir(), "report.html")
+	if err := writeHTMLReport(outputPath, report); err != nil {
+		t.Fatal(err)
+	}
+	contents, err := os.ReadFile(outputPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	html := string(contents)
+	for _, want := range []string{"MessMaid findings", "Similarity score distribution", "Copy rm command", "rm -i --", "Score 9", "Potential space in smaller files"} {
+		if !strings.Contains(html, want) {
+			t.Errorf("HTML report does not contain %q", want)
+		}
+	}
+	if strings.Contains(html, "<img src=x") || !strings.Contains(html, "&lt;img src=x") {
+		t.Fatal("file path was not escaped in the generated HTML")
+	}
+}
+
+func TestSamePathOrFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "index.sqlite")
+	if !samePathOrFile(path, filepath.Join(filepath.Dir(path), ".", filepath.Base(path))) {
+		t.Fatal("equivalent paths should be treated as the same file")
+	}
+	if samePathOrFile(path, path+".html") {
+		t.Fatal("different paths should not be treated as the same file")
+	}
+}

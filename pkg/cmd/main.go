@@ -31,6 +31,7 @@ func setupApp() *cli.App {
 			&commandVersion,
 			&commandScan,
 			&commandExplore,
+			&commandReport,
 			&commandScans,
 			&commandDiff,
 			&commandPrune,

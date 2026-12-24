@@ -92,6 +92,20 @@ pair. This keeps dense groups from generating quadratic work and can omit some
 pairs in unusually large groups. Use `messmaid explore --similarity-score 6`
 to show matches scoring at least 6.
 
+Generate a self-contained HTML report for the latest completed scan, with
+summary statistics, a score chart, searchable findings, and a copy button for
+each file's removal command:
+
+```sh
+messmaid report --output messmaid-report.html --similarity-score 6 --min-size 1GB
+```
+
+Open the generated file in a browser. Each copy button provides a safely quoted
+POSIX shell command using `rm -i` for that single file; the report never deletes
+anything itself. Similarity scores are heuristic, so review each pair before
+removing a file. The potential-space estimate adds the smaller file from each
+finding and can overcount when findings share files.
+
 Use `prune` to keep the newest 10 completed snapshots by default. Change the
 retention count with:
 
