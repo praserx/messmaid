@@ -77,6 +77,7 @@ type reportData struct {
 	MaximumScoreBin           int
 	ScoreBins                 []reportScoreBin
 	CandidateFiles            []reportCandidate
+	Groups                    []reportSimilarityGroup
 	Findings                  []reportFinding
 }
 
@@ -110,7 +111,17 @@ type reportCandidate struct {
 	Formatted     string
 	BestScore     int
 	FindingCount  int
+	GroupNumber   int
 	RemoveCommand string
+}
+
+type reportSimilarityGroup struct {
+	Number                      int
+	Files                       []reportCandidate
+	Matches                     []reportFinding
+	LargestFile                 reportCandidate
+	SpaceBeyondLargestBytes     int64
+	SpaceBeyondLargestFormatted string
 }
 
 func buildReportData(idx *index.Index, minimumScore int, minimumSize int64) (reportData, error) {
@@ -214,12 +225,88 @@ func buildReportData(idx *index.Index, minimumScore int, minimumSize int64) (rep
 		}
 		return report.CandidateFiles[left].Path < report.CandidateFiles[right].Path
 	})
+	report.Groups = buildReportGroups(report.CandidateFiles, report.Findings)
+	groupNumberByPath := make(map[string]int, len(report.CandidateFiles))
+	for _, group := range report.Groups {
+		for _, file := range group.Files {
+			groupNumberByPath[file.Path] = group.Number
+		}
+	}
+	for fileIndex := range report.CandidateFiles {
+		report.CandidateFiles[fileIndex].GroupNumber = groupNumberByPath[report.CandidateFiles[fileIndex].Path]
+	}
 	for _, bin := range report.ScoreBins {
 		if bin.Count > report.MaximumScoreBin {
 			report.MaximumScoreBin = bin.Count
 		}
 	}
 	return report, nil
+}
+
+func buildReportGroups(files []reportCandidate, findings []reportFinding) []reportSimilarityGroup {
+	if len(files) == 0 {
+		return nil
+	}
+
+	parents := make(map[string]string, len(files))
+	ranks := make(map[string]int, len(files))
+	for _, file := range files {
+		parents[file.Path] = file.Path
+	}
+	var findRoot func(string) string
+	findRoot = func(path string) string {
+		parent := parents[path]
+		if parent != path {
+			parents[path] = findRoot(parent)
+		}
+		return parents[path]
+	}
+	for _, finding := range findings {
+		firstRoot := findRoot(finding.First.Path)
+		secondRoot := findRoot(finding.Second.Path)
+		if firstRoot == secondRoot {
+			continue
+		}
+		if ranks[firstRoot] < ranks[secondRoot] {
+			parents[firstRoot] = secondRoot
+			continue
+		}
+		parents[secondRoot] = firstRoot
+		if ranks[firstRoot] == ranks[secondRoot] {
+			ranks[firstRoot]++
+		}
+	}
+
+	groups := make([]reportSimilarityGroup, 0)
+	groupIndexByRoot := make(map[string]int)
+	for _, file := range files {
+		root := findRoot(file.Path)
+		groupIndex, exists := groupIndexByRoot[root]
+		if !exists {
+			groupIndex = len(groups)
+			groupIndexByRoot[root] = groupIndex
+			groups = append(groups, reportSimilarityGroup{Number: groupIndex + 1})
+		}
+		group := &groups[groupIndex]
+		file.GroupNumber = group.Number
+		group.Files = append(group.Files, file)
+	}
+	for _, finding := range findings {
+		root := findRoot(finding.First.Path)
+		groups[groupIndexByRoot[root]].Matches = append(groups[groupIndexByRoot[root]].Matches, finding)
+	}
+	for groupIndex := range groups {
+		group := &groups[groupIndex]
+		if len(group.Files) == 0 {
+			continue
+		}
+		group.LargestFile = group.Files[0]
+		for _, file := range group.Files[1:] {
+			group.SpaceBeyondLargestBytes += file.Size
+		}
+		group.SpaceBeyondLargestFormatted = formatReportBytes(group.SpaceBeyondLargestBytes)
+	}
+	return groups
 }
 
 func addReportCandidate(candidates map[string]*reportCandidate, file index.ScanFile, score int) {
@@ -332,6 +419,12 @@ var htmlReportTemplate = template.Must(template.New("report").Parse(`<!doctype h
     button:focus-visible, input:focus-visible { outline: 3px solid #79b99a; outline-offset: 2px; }
     details { margin-top: 7px; color: var(--muted); font-size: .83rem; }
     details summary { cursor: pointer; }
+    .similarity-group { margin: 10px 0; padding: 12px; border: 1px solid var(--line); border-radius: 9px; }
+    .similarity-group > summary { color: var(--ink); font-weight: 700; }
+    .group-meta { margin: 10px 0; color: var(--muted); font-size: .88rem; }
+    .group-matches { margin: 12px 0 2px; }
+    .group-matches li { margin: 7px 0; overflow-wrap: anywhere; }
+    .group-matches code { overflow-wrap: anywhere; }
     .empty { color: var(--muted); text-align: center; padding: 26px; }
     footer { color: var(--muted); font-size: .85rem; margin-top: 20px; }
     @media (max-width: 600px) { main { padding: 22px 12px 36px; } .card { padding: 14px; } }
@@ -361,6 +454,44 @@ var htmlReportTemplate = template.Must(template.New("report").Parse(`<!doctype h
     </div>
   </section>
 
+  <section class="card" aria-labelledby="groups-heading">
+    <h2 id="groups-heading">Connected match groups</h2>
+    <p class="muted">Each group gathers files connected by one or more saved pair matches. Expand a group to review its files and exact matched pairs.</p>
+    {{if .Groups}}
+      {{range .Groups}}
+      <details class="similarity-group" id="group-{{.Number}}">
+        <summary>Group {{.Number}} · {{len .Files}} files · {{len .Matches}} matched pairs · largest {{.LargestFile.Formatted}}</summary>
+        <p class="group-meta">{{.SpaceBeyondLargestFormatted}} in files beyond the largest file, if you decide to keep that one.</p>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>File</th><th>Size</th><th>Best score</th><th>Matches</th><th>Action</th></tr></thead>
+            <tbody>
+              {{range .Files}}
+              <tr>
+                <td><span class="path">{{.Path}}</span></td>
+                <td>{{.Formatted}}</td>
+                <td><span class="score">{{.BestScore}} / 12</span></td>
+                <td>{{.FindingCount}}</td>
+                <td><button type="button" class="copy-command" data-command="{{.RemoveCommand}}">Copy rm command</button></td>
+              </tr>
+              {{end}}
+            </tbody>
+          </table>
+        </div>
+        <details class="group-matches">
+          <summary>Exact matched pairs ({{len .Matches}})</summary>
+          <ol>
+            {{range .Matches}}
+            <li><span class="score">{{.Score}} / 12</span> <code>{{.First.Path}}</code> ↔ <code>{{.Second.Path}}</code><br><span class="muted">Name {{.NameMatchScore}} · size {{.SizeMatchScore}} · duration {{.DurationMatchScore}} · sample {{.HashMatchScore}}</span></li>
+            {{end}}
+          </ol>
+        </details>
+      </details>
+      {{end}}
+    {{else}}<p class="empty">No match groups in this report.</p>{{end}}
+    <p class="note"><strong>Check the pair list before choosing one file to keep.</strong> Group membership is transitive: two files in a group may be connected through another file without having a direct match with each other.</p>
+  </section>
+
   <section class="card" aria-labelledby="candidate-files-heading">
     <div class="toolbar">
       <div>
@@ -379,12 +510,13 @@ var htmlReportTemplate = template.Must(template.New("report").Parse(`<!doctype h
     {{if .CandidateFiles}}
     <div class="table-wrap">
       <table class="candidate-table">
-        <thead><tr><th>File</th><th>Size</th><th>Best score</th><th>Matches</th><th>Action</th></tr></thead>
+        <thead><tr><th>File</th><th>Size</th><th>Group</th><th>Best score</th><th>Matches</th><th>Action</th></tr></thead>
         <tbody id="candidate-files">
           {{range .CandidateFiles}}
           <tr class="candidate-row" data-size="{{.Size}}" data-score="{{.BestScore}}">
             <td><span class="path">{{.Path}}</span></td>
             <td>{{.Formatted}}</td>
+            <td><a class="group-link" href="#group-{{.GroupNumber}}">Group {{.GroupNumber}}</a></td>
             <td><span class="score">{{.BestScore}} / 12</span></td>
             <td>{{.FindingCount}}</td>
             <td><button type="button" class="copy-command" data-command="{{.RemoveCommand}}">Copy rm command</button></td>
@@ -534,6 +666,12 @@ var htmlReportTemplate = template.Must(template.New("report").Parse(`<!doctype h
     });
     applyCandidateFilters();
   }
+  document.querySelectorAll('.group-link').forEach(link => {
+    link.addEventListener('click', () => {
+      const group = document.querySelector(link.getAttribute('href'));
+      if (group) group.open = true;
+    });
+  });
 </script>
 </body>
 </html>
