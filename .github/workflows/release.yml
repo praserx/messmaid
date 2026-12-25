@@ -38,14 +38,14 @@ jobs:
   build:
     needs: verify
     strategy:
-      fail-fast: true
+      fail-fast: false
       matrix:
         include:
           - runner: ubuntu-24.04
             goos: linux
             goarch: amd64
             extension: ''
-          - runner: macos-15
+          - runner: macos-15-intel
             goos: darwin
             goarch: arm64
             extension: ''
@@ -69,6 +69,16 @@ jobs:
           go-version-file: go.mod
           cache: true
 
+      - name: Configure Apple Silicon cross-compilation
+        if: matrix.goos == 'darwin'
+        shell: bash
+        run: |
+          sdk_path="$(xcrun --show-sdk-path --sdk macosx)"
+          clang="$(xcrun --sdk macosx --find clang)"
+          echo "CC=${clang} -arch ${GOARCH} -isysroot ${sdk_path}" >> "$GITHUB_ENV"
+          echo "CGO_CFLAGS=-arch ${GOARCH} -isysroot ${sdk_path}" >> "$GITHUB_ENV"
+          echo "CGO_LDFLAGS=-arch ${GOARCH} -isysroot ${sdk_path}" >> "$GITHUB_ENV"
+
       - name: Configure static MinGW runtime linkage
         if: matrix.goos == 'windows'
         shell: bash
@@ -83,6 +93,18 @@ jobs:
           go build -trimpath \
             -ldflags "-s -w -X github.com/praserx/messmaid/pkg/version.Version=${version}" \
             -o "dist/${binary}" ./pkg/cmd
+
+      - name: Verify macOS binary architecture
+        if: matrix.goos == 'darwin'
+        shell: bash
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          binary="messmaid_${version}_${GOOS}_${GOARCH}${BINARY_EXTENSION}"
+          architectures="$(lipo -archs "dist/${binary}")"
+          if [[ "$architectures" != "$GOARCH" ]]; then
+            echo "Expected a ${GOARCH} macOS binary, got: ${architectures}" >&2
+            exit 1
+          fi
 
       - name: Check Windows binary runtime dependencies
         if: matrix.goos == 'windows'

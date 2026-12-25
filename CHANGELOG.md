@@ -28,3 +28,9 @@ versioning; `v1.0.0` is the first stable release.
 ### Removed
 
 - The unused Protocol Buffers index prototype and its code-generation setup.
+
+### Fixed
+
+- Build the macOS arm64 release on an Intel-hosted macOS runner using Xcode's
+  cross-compilation support, and verify the resulting binary architecture.
+- Let independent release builds finish when one matrix job fails.
