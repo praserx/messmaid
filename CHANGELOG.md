@@ -1,9 +1,9 @@
 # Changelog
 
-Notable changes to MessMaid are recorded here. Releases before 1.0 use `v0.y.z`
-tags and are published as GitHub pre-releases.
+Notable changes to MessMaid are recorded here. Releases follow semantic
+versioning; `v1.0.0` is the first stable release.
 
-## [Unreleased]
+## [1.0.0] - 2026-12-25
 
 ### Added
 

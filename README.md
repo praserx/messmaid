@@ -21,9 +21,9 @@ Once you have Go installed, install the command with:
 go install github.com/praserx/messmaid/pkg/cmd@latest
 ```
 
-Releases use `v0.y.z` tags while MessMaid is before 1.0. Each tag creates a
-GitHub pre-release with Linux amd64, macOS arm64, and Windows amd64 archives
-and SHA-256 checksums. See
+Releases use semantic version tags (`vMAJOR.MINOR.PATCH`). Version `v1.0.0` is
+the first stable release. Each tag creates a GitHub release with Linux amd64,
+macOS arm64, and Windows amd64 archives and SHA-256 checksums. See
 [CHANGELOG.md](CHANGELOG.md) for changes.
 
 ## Usage

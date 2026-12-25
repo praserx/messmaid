@@ -3,7 +3,7 @@ name: Release
 on:
   push:
     tags:
-      - 'v0.*.*'
+      - 'v*.*.*'
 
 permissions:
   contents: write
@@ -24,8 +24,8 @@ jobs:
       - name: Verify release tag
         shell: bash
         run: |
-          if [[ ! "$GITHUB_REF_NAME" =~ ^v0\.[0-9]+\.[0-9]+$ ]]; then
-            echo "Release tags must use v0.y.z (for example v0.1.0)." >&2
+          if [[ ! "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Release tags must use stable vMAJOR.MINOR.PATCH format (for example v1.0.0)." >&2
             exit 1
           fi
 
@@ -137,11 +137,11 @@ jobs:
           cd dist
           sha256sum messmaid_*.tar.gz messmaid_*.zip > checksums.txt
 
-      - name: Publish GitHub pre-release
+      - name: Publish GitHub release
         uses: softprops/action-gh-release@v3
         with:
           name: MessMaid ${{ github.ref_name }}
-          prerelease: true
+          prerelease: false
           generate_release_notes: true
           files: |
             dist/*.tar.gz
